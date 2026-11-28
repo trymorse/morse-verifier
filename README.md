@@ -7,8 +7,9 @@
 This command checks that the enclaves serving Morse's API run code you can read. It needs no account, only Node 24 or later and `git`.
 
 ```sh
-npx @askmorse/verify                  # inference.trymorse.ai, the API key door
-npx @askmorse/verify api.trymorse.ai  # the web app's host
+npx @askmorse/verify                         # inference.trymorse.ai, the API key door
+npx @askmorse/verify api.morseinference.com  # the same door's second name
+npx @askmorse/verify api.trymorse.ai         # the web app's host
 npx @askmorse/verify [host] [--release <name|commit>] [--rebuild] [--help] [--version]
 ```
 
@@ -127,7 +128,7 @@ import { attested } from "@askmorse/verify";
 const client = new OpenAI({ baseURL: "https://inference.trymorse.ai/v1", apiKey: process.env.MORSE_API_KEY, fetch: attested() });
 ```
 
-Without `origin` it uses `https://inference.trymorse.ai`. Pass `origin` to reach another host.
+Without `origin` it sends to either of the door's two names, `https://inference.trymorse.ai` or `https://api.morseinference.com`, whichever `baseURL` names. The second serves the text models marked uncensored and a few others. Pass `origin` to reach another host.
 
 - It runs on Node 24 or later with `git`, so not in browsers, edge runtimes, or `node:24-slim`.
 - It works with openai 4 to 7. On openai 4, write `fetch: attested() as never`.

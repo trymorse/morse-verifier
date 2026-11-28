@@ -43,8 +43,6 @@ type Fetch = (
 ) => Promise<Response>;
 
 export interface AttestedOptions {
-	/** Where Morse's API is, over HTTPS. Default https://inference.trymorse.ai. A request to any other
-	 * origin throws, so your API key goes nowhere else. */
 	readonly origin?: string;
 }
 
@@ -456,13 +454,13 @@ async function opened(
 	);
 }
 
-const ORIGIN = "https://inference.trymorse.ai";
+const MORSE_ORIGINS = [
+	"https://inference.trymorse.ai",
+	"https://api.morseinference.com",
+] as const;
 const perProcess = new Map<string, Fetch>();
 
-/** A fetch that seals every request carrying content to Morse's verified enclave keys, passes the
- * relay's four plain GETs through, and throws for anything else. It needs git on PATH, to check
- * each image's source. Every call for an origin shares one fetch, with its keys and lookups. */
-export function attested({ origin = ORIGIN }: AttestedOptions = {}): Fetch {
+function forOrigin(origin: string): Fetch {
 	const at = new URL(origin);
 	if (at.protocol !== "https:")
 		throw new TypeError(
@@ -478,4 +476,23 @@ export function attested({ origin = ORIGIN }: AttestedOptions = {}): Fetch {
 	});
 	perProcess.set(at.origin, send);
 	return send;
+}
+
+async function eitherMorseOrigin(
+	input: string | URL | Request,
+	init?: RequestInit,
+): Promise<Response> {
+	const origin = new URL(input instanceof Request ? input.url : input).origin;
+	if (!(MORSE_ORIGINS as readonly string[]).includes(origin))
+		throw new Error(
+			`attested() sends only to ${MORSE_ORIGINS.join(" or ")}, and this request is to ${origin}, where your API key would go. Nothing was sent.`,
+		);
+	return forOrigin(origin)(input, init);
+}
+
+/** A fetch that seals every request carrying content to Morse's verified enclave keys, passes the
+ * relay's four plain GETs through, and throws for anything else. It needs git on PATH, to check
+ * each image's source. Every call for an origin shares one fetch, with its keys and lookups. */
+export function attested({ origin }: AttestedOptions = {}): Fetch {
+	return origin === undefined ? eitherMorseOrigin : forOrigin(origin);
 }

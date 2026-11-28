@@ -416,15 +416,31 @@ describe("what attested() won't send", () => {
 		expect(s.sealed()).toEqual([]);
 	});
 
-	it("only goes to an HTTPS origin, and shares one fetch per origin", () => {
+	it("only goes to an HTTPS origin, shares one fetch per origin, and by default sends to either of Morse's two", async () => {
 		expect(() => attested({ origin: "http://api.trymorse.ai" })).toThrow(
 			/^attested\(\) sends only over HTTPS/,
 		);
-		expect(attested()).toBe(
+		expect(attested({ origin: "https://inference.trymorse.ai" })).toBe(
 			attested({ origin: "https://inference.trymorse.ai/" }),
 		);
-		expect(attested()).not.toBe(
+		expect(attested({ origin: "https://inference.trymorse.ai" })).not.toBe(
 			attested({ origin: "https://api.trymorse.ai" }),
+		);
+		const pastOriginCheck = (url: string) =>
+			attested()(url, { headers: SDK, signal: AbortSignal.abort() }).then(
+				() => "sent",
+				(e: Error) => e.name,
+			);
+		expect(
+			await pastOriginCheck("https://inference.trymorse.ai/v1/models"),
+		).toBe("AbortError");
+		expect(
+			await pastOriginCheck("https://api.morseinference.com/v1/models"),
+		).toBe("AbortError");
+		expect(
+			(await failure(attested()("https://api.trymorse.ai/v1/models"))).message,
+		).toBe(
+			"attested() sends only to https://inference.trymorse.ai or https://api.morseinference.com, and this request is to https://api.trymorse.ai, where your API key would go. Nothing was sent.",
 		);
 	});
 
