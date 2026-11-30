@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { type Bytes, toBase64 } from "../bytes.ts";
 import { forgeNitro } from "../testing/forge.ts";
 import { fake, LIVE, LOG, NOW, reply } from "../testing/world.ts";
@@ -60,15 +60,23 @@ describe("npx @askmorse/verify", () => {
 	});
 
 	it("keeps every line to 80 characters, and prints no middle dot and none of four claims it can't back", async () => {
-		for (const argv of [[], ["--rebuild"], ["--release", "v2026.11.15"]]) {
-			const { out } = await run(argv);
-			for (const line of out.split("\n"))
-				expect(line.length, line).toBeLessThanOrEqual(80);
-			// The log being append-only, every build being logged, the connection ending inside the
-			// enclave, and no one being served another image: claims an earlier draft made.
-			expect(out).not.toMatch(
-				/·|append-only|every build is logged|your connection ends inside|no one can be served a different one/,
-			);
+		// why: --rebuild prints the path of the directory it builds in, which no wrap can split. A
+		// Mac's own temporary directory (/var/folders/…/T) makes that path alone longer than 80
+		// characters, so the run takes /tmp, as golden.test.ts does.
+		vi.stubEnv("TMPDIR", "/tmp");
+		try {
+			for (const argv of [[], ["--rebuild"], ["--release", "v2026.11.15"]]) {
+				const { out } = await run(argv);
+				for (const line of out.split("\n"))
+					expect(line.length, line).toBeLessThanOrEqual(80);
+				// The log being append-only, every build being logged, the connection ending inside the
+				// enclave, and no one being served another image: claims an earlier draft made.
+				expect(out).not.toMatch(
+					/·|append-only|every build is logged|your connection ends inside|no one can be served a different one/,
+				);
+			}
+		} finally {
+			vi.unstubAllEnvs();
 		}
 	});
 
