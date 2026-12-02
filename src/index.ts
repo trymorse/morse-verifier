@@ -26,6 +26,7 @@ export {
 	pinNamed,
 	UnpinnedError,
 } from "./pins.ts";
+export { AttestationRefusal, type ProxyCheck } from "./refusal.ts";
 export {
 	HeadTooLarge,
 	MAX_KEYS,

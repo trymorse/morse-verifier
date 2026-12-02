@@ -119,4 +119,63 @@ describe("verifyInstances", () => {
 			false,
 		);
 	});
+	// why: the approved fix for the proxy_unattested failures in Grafana, whose reason the app did
+	// not report: each stage of a document names itself when it refuses.
+	it("names the stage each document was refused at, from the first instance's", async () => {
+		const forge = await forgeNitro();
+		const document = async (o: Partial<DocumentOptions> = {}) =>
+			toBase64(
+				await forge.document({
+					timestamp: now - MINUTE,
+					publicKey: newKey(),
+					...o,
+				}),
+			);
+		const trust = { ...dev, standIns: false, root: forge.root };
+		const checkOf = (instances: string[], pins = [pinOf()]) =>
+			verifyInstances(instances, { ...trust, pins }, now).then(
+				() => "attested",
+				(e: UnattestedError) => e.check,
+			);
+		const zero = "00".repeat(48);
+		expect(await checkOf([])).toBe("no_instance");
+		expect(await checkOf([toBase64(new Uint8Array([0x84, 0x40]))])).toBe(
+			"doc_other",
+		);
+		expect(
+			await checkOf([await document({ timestamp: now - 31 * MINUTE })]),
+		).toBe("doc_stale");
+		expect(
+			await checkOf([await document({ timestamp: now + 6 * MINUTE })]),
+		).toBe("doc_clock_ahead");
+		expect(await checkOf([await document({ signWith: "stranger" })])).toBe(
+			"doc_signature",
+		);
+		const other = await forgeNitro();
+		expect(
+			await verifyInstances(
+				[await document()],
+				{ ...trust, root: other.root, pins: [pinOf()] },
+				now,
+			).then(
+				() => "attested",
+				(e: UnattestedError) => e.check,
+			),
+		).toBe("doc_chain");
+		expect(await checkOf([await document({ alg: -7 })])).toBe("doc_unreadable");
+		expect(
+			await checkOf([
+				await document({ pcrs: { pcr0: zero, pcr1: zero, pcr2: zero } }),
+			]),
+		).toBe("doc_image");
+		expect(await checkOf([await document()], [pinOf({ revoked: true })])).toBe(
+			"doc_image",
+		);
+		expect(
+			await checkOf([await document()], [pinOf({ pcr0: "b0".repeat(48) })]),
+		).toBe("doc_unpinned");
+		expect(
+			await checkOf([await document({ userData: new Uint8Array(8) })]),
+		).toBe("doc_key");
+	});
 });

@@ -10,6 +10,7 @@ import {
 	verifyNitroDocument,
 } from "./nitro.ts";
 import { UnpinnedError } from "./pins.ts";
+import { AttestationRefusal, type ProxyCheck } from "./refusal.ts";
 import { keyIdOf, newestKeys } from "./seal.ts";
 
 export interface ProxyTrustAnchors extends Omit<Expectation, "now"> {
@@ -26,6 +27,7 @@ export class UnattestedError extends Error {
 	/** Whether an instance's document verified but names an image no pin does, which pins of a later
 	 * release may. No pins lift any other refusal. */
 	readonly unpinned: boolean;
+	readonly check: ProxyCheck;
 	/** `refusals` is why each instance was refused, in the proxy's order. */
 	constructor(readonly refusals: readonly Error[]) {
 		super(
@@ -34,6 +36,15 @@ export class UnattestedError extends Error {
 				: `no proxy instance is attested: ${refusals.map((r) => r.message).join("; ")}`,
 		);
 		this.unpinned = refusals.some((r) => r instanceof UnpinnedError);
+		const first = refusals[0];
+		this.check =
+			first === undefined
+				? "no_instance"
+				: first instanceof UnpinnedError
+					? "doc_unpinned"
+					: first instanceof AttestationRefusal
+						? first.check
+						: "doc_other";
 	}
 }
 
@@ -83,7 +94,11 @@ export async function proveInstance(
 	report?: (step: NitroStep) => void,
 ): Promise<{ key: AttestedKey; standIn: boolean }> {
 	const document = fromBase64(instance);
-	if (!document) throw new Error("the document is not base64");
+	if (!document)
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the document is not base64",
+		);
 	return isJson(document)
 		? { key: await verifyStandIn(document, trust, now), standIn: true }
 		: {

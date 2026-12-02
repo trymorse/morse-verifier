@@ -1,6 +1,12 @@
 import { type Bytes, enc, equalBytes, hex } from "./bytes.ts";
 import { type Cbor, decodeCbor, encodeCborArray } from "./cbor.ts";
-import { checkPcrs, type Pcrs, type PinnedImage } from "./pins.ts";
+import {
+	checkPcrs,
+	type Pcrs,
+	type PinnedImage,
+	UnpinnedError,
+} from "./pins.ts";
+import { AttestationRefusal } from "./refusal.ts";
 import { keyIdOf } from "./seal.ts";
 import { type Cert, importKey, P384, parseCert, verifyChain } from "./x509.ts";
 
@@ -47,7 +53,8 @@ const field = (map: Cbor, key: string | number): Cbor | undefined =>
 
 function bytesAt(map: Cbor, key: string | number): Bytes {
 	const value = field(map, key);
-	if (!(value instanceof Uint8Array)) throw new Error(`${key} is not bytes`);
+	if (!(value instanceof Uint8Array))
+		throw new AttestationRefusal("doc_unreadable", `${key} is not bytes`);
 	return value;
 }
 
@@ -57,7 +64,8 @@ export function keyInUserData(userData: Bytes, environment: string): Bytes {
 		userData.length !== prefix.length + KEY_BYTES ||
 		!equalBytes(userData.subarray(0, prefix.length), prefix)
 	)
-		throw new Error(
+		throw new AttestationRefusal(
+			"doc_key",
 			`user_data does not name a ${environment} key: ${new TextDecoder().decode(userData.subarray(0, 40))}`,
 		);
 	return userData.slice(prefix.length);
@@ -65,11 +73,13 @@ export function keyInUserData(userData: Bytes, environment: string): Bytes {
 
 export function checkFresh(issuedAt: number, now: number) {
 	if (now - issuedAt > MAX_AGE_MS)
-		throw new Error(
+		throw new AttestationRefusal(
+			"doc_stale",
 			`the document is ${Math.round((now - issuedAt) / 60_000)} minutes old`,
 		);
 	if (issuedAt - now > MAX_AHEAD_MS)
-		throw new Error(
+		throw new AttestationRefusal(
+			"doc_clock_ahead",
 			`the document is ${Math.round((issuedAt - now) / 60_000)} minutes ahead of this device's clock`,
 		);
 }
@@ -89,22 +99,37 @@ export async function verifyNitroDocument(
 	)
 		sign1 = sign1.value;
 	if (!Array.isArray(sign1) || sign1.length !== 4)
-		throw new Error("the document is not a COSE_Sign1");
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the document is not a COSE_Sign1",
+		);
 	const [protectedHeader, , payloadBytes, signature] = sign1 as Cbor[];
 	if (
 		!(protectedHeader instanceof Uint8Array) ||
 		!(payloadBytes instanceof Uint8Array) ||
 		!(signature instanceof Uint8Array)
 	)
-		throw new Error("the COSE_Sign1 is malformed");
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the COSE_Sign1 is malformed",
+		);
 	if (field(decodeCbor(protectedHeader), 1) !== ES384)
-		throw new Error("the document is not signed with ES384");
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the document is not signed with ES384",
+		);
 	const payload = decodeCbor(payloadBytes);
 	if (field(payload, "digest") !== "SHA384")
-		throw new Error("the document's digest is not SHA384");
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the document's digest is not SHA384",
+		);
 	const issuedAt = field(payload, "timestamp");
 	if (typeof issuedAt !== "number")
-		throw new Error("the document has no timestamp");
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the document has no timestamp",
+		);
 
 	const leaf = parseCert(bytesAt(payload, "certificate"));
 	const bundle = field(payload, "cabundle");
@@ -113,11 +138,28 @@ export async function verifyNitroDocument(
 		bundle.length === 0 ||
 		!bundle.every((c) => c instanceof Uint8Array)
 	)
-		throw new Error("the document's cabundle is not a list of certificates");
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the document's cabundle is not a list of certificates",
+		);
 	if (leaf.ca || leaf.curve !== P384)
-		throw new Error("the signing certificate is not a P-384 leaf");
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"the signing certificate is not a P-384 leaf",
+		);
 	const intermediates = (bundle as Bytes[]).slice(1).reverse().map(parseCert);
-	await verifyChain([leaf, ...intermediates], expect.root, new Date(issuedAt));
+	try {
+		await verifyChain(
+			[leaf, ...intermediates],
+			expect.root,
+			new Date(issuedAt),
+		);
+	} catch (e) {
+		throw new AttestationRefusal(
+			"doc_chain",
+			e instanceof Error ? e.message : String(e),
+		);
+	}
 	const signed = await crypto.subtle.verify(
 		{ name: "ECDSA", hash: "SHA-384" },
 		await importKey(leaf, "SHA-384"),
@@ -129,7 +171,11 @@ export async function verifyNitroDocument(
 			payloadBytes,
 		]),
 	);
-	if (!signed) throw new Error("the document's signature does not verify");
+	if (!signed)
+		throw new AttestationRefusal(
+			"doc_signature",
+			"the document's signature does not verify",
+		);
 	report?.({ step: "signed", issuedAt, chainLength: intermediates.length + 1 });
 
 	checkFresh(issuedAt, expect.now);
@@ -138,7 +184,17 @@ export async function verifyNitroDocument(
 	const pcrs = field(payload, "pcrs");
 	const pcr = (n: number) => hex(bytesAt(pcrs ?? null, n));
 	const pcrsOf = { pcr0: pcr(0), pcr1: pcr(1), pcr2: pcr(2) };
-	const pin = checkPcrs(expect.pins, expect.environment, pcrsOf);
+	let pin: PinnedImage;
+	try {
+		pin = checkPcrs(expect.pins, expect.environment, pcrsOf);
+	} catch (e) {
+		throw e instanceof UnpinnedError
+			? e
+			: new AttestationRefusal(
+					"doc_image",
+					e instanceof Error ? e.message : String(e),
+				);
+	}
 	report?.({ step: "build", pin, pcrs: pcrsOf });
 
 	const publicKey = keyInUserData(
