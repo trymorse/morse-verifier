@@ -15,13 +15,9 @@ import {
 	SealedReplyError,
 	sealRequest,
 } from "./seal.ts";
+import { sealVectors } from "./testing/seal_vectors.ts";
 
-const vectors = JSON.parse(
-	readFileSync(
-		new URL("./testdata/seal_vectors.json", import.meta.url),
-		"utf8",
-	),
-) as {
+const vectors = sealVectors() as {
 	suite: Record<string, string>;
 	recipients: { public_key: string; key_id: string }[];
 	requests: {

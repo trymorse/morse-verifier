@@ -1,6 +1,3 @@
-// The enclave's side of a seal, for tests: it opens a request sealed to its X25519 key and seals a
-// reply frame by frame, as the backend's internal/seal does. opener.test.ts holds both to
-// seal_vectors.json, which the backend wrote.
 import { x25519 } from "@noble/curves/ed25519.js";
 import { type Bytes, concat, dec, hex } from "../bytes.ts";
 import { CEK_INFO, frameKeys, frameNonce, hpkeKeys, keyIdOf } from "../seal.ts";

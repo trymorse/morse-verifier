@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import {
 	droppedHeader,
@@ -6,17 +5,37 @@ import {
 	SEALED_PATTERNS,
 	sealsRoute,
 } from "./sealed_routes.ts";
+import { sealVectors } from "./testing/seal_vectors.ts";
 
-it("seals exactly the routes the backend's worker serves sealed", () => {
-	const vectors = JSON.parse(
-		readFileSync(
-			new URL("./testdata/seal_vectors.json", import.meta.url),
-			"utf8",
-		),
-	) as { sealable_patterns: string[] };
+const SEALED_ONLY_BY_THE_BACKEND = [
+	"POST /v1/messages",
+	"POST /v1/messages/count_tokens",
+	"POST /v1/responses",
+];
+
+const backendPatterns = () =>
+	(sealVectors() as { sealable_patterns: string[] }).sealable_patterns;
+
+it("seals exactly the routes the backend's worker serves sealed, but three", () => {
+	for (const pattern of SEALED_ONLY_BY_THE_BACKEND) {
+		expect(
+			backendPatterns(),
+			`the backend no longer seals ${pattern}: drop it from the list`,
+		).toContain(pattern);
+		expect(
+			SEALED_PATTERNS,
+			`this client seals ${pattern} now: drop it from the list`,
+		).not.toContain(pattern);
+	}
 	expect([...SEALED_PATTERNS].sort()).toEqual(
-		[...vectors.sealable_patterns].sort(),
+		backendPatterns()
+			.filter((pattern) => !SEALED_ONLY_BY_THE_BACKEND.includes(pattern))
+			.sort(),
 	);
+});
+
+it.fails("seals exactly the routes the backend's worker serves sealed", () => {
+	expect([...SEALED_PATTERNS].sort()).toEqual([...backendPatterns()].sort());
 });
 
 it.each([

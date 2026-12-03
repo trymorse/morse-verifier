@@ -1,14 +1,9 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { concat, hex, unhex } from "../bytes.ts";
 import { enclaveKey, replySealer } from "./opener.ts";
+import { sealVectors } from "./seal_vectors.ts";
 
-const vectors = JSON.parse(
-	readFileSync(
-		new URL("../testdata/seal_vectors.json", import.meta.url),
-		"utf8",
-	),
-) as {
+const vectors = sealVectors() as {
 	recipients: { private_key: string }[];
 	requests: {
 		name: string;
