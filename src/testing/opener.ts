@@ -1,8 +1,19 @@
 import { x25519 } from "@noble/curves/ed25519.js";
 import { type Bytes, concat, dec, hex } from "../bytes.ts";
-import { CEK_INFO, frameKeys, frameNonce, hpkeKeys, keyIdOf } from "../seal.ts";
+import {
+	CEK_INFO,
+	frameKeys,
+	frameNonce,
+	hpkeKeys,
+	hpkeKeysXWing,
+	keyIdOf,
+	XWING_ENC_BYTES,
+	xwingDecapsulate,
+	xwingPublicKey,
+} from "../seal.ts";
 
 const ENTRY = 8 + 32 + 48;
+const ENTRY_XWING = 8 + XWING_ENC_BYTES + 48;
 const PAD = 1024;
 
 export interface Opened {
@@ -18,10 +29,12 @@ export interface Opened {
 }
 
 /** The key ids, hex, a sealed request names, in order. */
-export const keyIdsOf = (sealed: Bytes): string[] =>
-	Array.from({ length: sealed[1] }, (_, n) =>
-		hex(sealed.subarray(2 + n * ENTRY, 10 + n * ENTRY)),
+export const keyIdsOf = (sealed: Bytes): string[] => {
+	const entry = sealed[0] === 2 ? ENTRY_XWING : ENTRY;
+	return Array.from({ length: sealed[1] }, (_, n) =>
+		hex(sealed.subarray(2 + n * entry, 10 + n * entry)),
 	);
+};
 
 const decrypt = async (
 	key: Uint8Array,
@@ -43,6 +56,25 @@ const decrypt = async (
 		),
 	) as Bytes;
 
+async function openInner(
+	sealed: Bytes,
+	entry: number,
+	cek: Bytes,
+): Promise<Opened> {
+	const aad = sealed.slice(0, 2 + sealed[1] * entry);
+	const ct = sealed.slice(aad.length);
+	if (ct.length % PAD !== 0) throw new Error("the ciphertext is not padded");
+	const inner = await decrypt(cek, new Uint8Array(12), ct, aad);
+	const size = new DataView(inner.buffer).getUint32(0);
+	const head = JSON.parse(
+		dec.decode(inner.subarray(4, 4 + size)),
+	) as Opened["head"];
+	const end = 4 + size + head.body_len;
+	if (inner.subarray(end).some((b) => b !== 0))
+		throw new Error("the padding is not zeros");
+	return { head, body: inner.slice(4 + size, end), cek };
+}
+
 /** An enclave's key pair. `open` reads a request sealed to it, or is undefined when no entry
  * names it, as the worker then answers 421. */
 export function enclaveKey(
@@ -52,8 +84,7 @@ export function enclaveKey(
 	const open = async (sealed: Bytes): Promise<Opened | undefined> => {
 		const n = keyIdsOf(sealed).indexOf(hex(await keyIdOf(publicKey)));
 		if (sealed[0] !== 1 || n < 0) return undefined;
-		const aad = sealed.slice(0, 2 + sealed[1] * ENTRY);
-		const entry = aad.subarray(2 + n * ENTRY, 2 + (n + 1) * ENTRY);
+		const entry = sealed.subarray(2 + n * ENTRY, 2 + (n + 1) * ENTRY);
 		const encapsulated = entry.slice(8, 40);
 		const { key, nonce } = hpkeKeys(
 			x25519.getSharedSecret(secret, encapsulated),
@@ -62,17 +93,34 @@ export function enclaveKey(
 			CEK_INFO,
 		);
 		const cek = await decrypt(key, nonce, entry.slice(40), entry.slice(0, 8));
-		const ct = sealed.slice(aad.length);
-		if (ct.length % PAD !== 0) throw new Error("the ciphertext is not padded");
-		const inner = await decrypt(cek, new Uint8Array(12), ct, aad);
-		const size = new DataView(inner.buffer).getUint32(0);
-		const head = JSON.parse(
-			dec.decode(inner.subarray(4, 4 + size)),
-		) as Opened["head"];
-		const end = 4 + size + head.body_len;
-		if (inner.subarray(end).some((b) => b !== 0))
-			throw new Error("the padding is not zeros");
-		return { head, body: inner.slice(4 + size, end), cek };
+		return openInner(sealed, ENTRY, cek);
+	};
+	return { publicKey, open };
+}
+
+export function enclaveXWingKey(
+	seed: Bytes = crypto.getRandomValues(new Uint8Array(32)),
+) {
+	const publicKey = xwingPublicKey(seed);
+	const open = async (sealed: Bytes): Promise<Opened | undefined> => {
+		const n = keyIdsOf(sealed).indexOf(hex(await keyIdOf(publicKey)));
+		if (sealed[0] !== 2 || n < 0) return undefined;
+		const entry = sealed.subarray(
+			2 + n * ENTRY_XWING,
+			2 + (n + 1) * ENTRY_XWING,
+		);
+		const encapsulated = entry.slice(8, 8 + XWING_ENC_BYTES);
+		const { key, nonce } = hpkeKeysXWing(
+			xwingDecapsulate(encapsulated, seed),
+			CEK_INFO,
+		);
+		const cek = await decrypt(
+			key,
+			nonce,
+			entry.slice(8 + XWING_ENC_BYTES),
+			entry.slice(0, 8),
+		);
+		return openInner(sealed, ENTRY_XWING, cek);
 	};
 	return { publicKey, open };
 }

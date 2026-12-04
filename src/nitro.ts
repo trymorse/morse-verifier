@@ -1,4 +1,11 @@
-import { type Bytes, enc, equalBytes, hex } from "./bytes.ts";
+import {
+	type Bytes,
+	enc,
+	equalBytes,
+	fromBase64,
+	hex,
+	sha256Bytes,
+} from "./bytes.ts";
 import { type Cbor, decodeCbor, encodeCborArray } from "./cbor.ts";
 import {
 	checkPcrs,
@@ -7,10 +14,13 @@ import {
 	UnpinnedError,
 } from "./pins.ts";
 import { AttestationRefusal } from "./refusal.ts";
-import { keyIdOf } from "./seal.ts";
+import { keyIdOf, XWING_PUBLIC_KEY_BYTES } from "./seal.ts";
 import { type Cert, importKey, P384, parseCert, verifyChain } from "./x509.ts";
 
 export const USER_DATA_PREFIX = "morse-proxy-hpke-v1|";
+// why: user_data is capped at 1,024 bytes, so v2 names the X-Wing key (1,216 bytes) by its
+// SHA-256, after the X25519 key. The key itself comes in the relay's listing and is held to it.
+export const USER_DATA_PREFIX_XWING = "morse-proxy-hpke-v2|";
 export const MAX_AGE_MS = 30 * 60_000;
 const MAX_AHEAD_MS = 5 * 60_000;
 const ES384 = -35;
@@ -20,6 +30,8 @@ export interface AttestedKey {
 	readonly publicKey: Bytes;
 	readonly keyId: Bytes;
 	readonly issuedAt: number;
+	readonly xwingSha256?: Bytes;
+	readonly xwing?: { readonly publicKey: Bytes; readonly keyId: Bytes };
 }
 
 /** What a Nitro document attests besides its key: its PCRs, its module_id, and the key its
@@ -58,17 +70,50 @@ function bytesAt(map: Cbor, key: string | number): Bytes {
 	return value;
 }
 
-export function keyInUserData(userData: Bytes, environment: string): Bytes {
-	const prefix = enc.encode(`${USER_DATA_PREFIX}${environment}|`);
+export function keysInUserData(
+	userData: Bytes,
+	environment: string,
+): { publicKey: Bytes; xwingSha256?: Bytes } {
+	const v1 = enc.encode(`${USER_DATA_PREFIX}${environment}|`);
 	if (
-		userData.length !== prefix.length + KEY_BYTES ||
-		!equalBytes(userData.subarray(0, prefix.length), prefix)
+		userData.length === v1.length + KEY_BYTES &&
+		equalBytes(userData.subarray(0, v1.length), v1)
 	)
-		throw new AttestationRefusal(
-			"doc_key",
-			`user_data does not name a ${environment} key: ${new TextDecoder().decode(userData.subarray(0, 40))}`,
-		);
-	return userData.slice(prefix.length);
+		return { publicKey: userData.slice(v1.length) };
+	const v2 = enc.encode(`${USER_DATA_PREFIX_XWING}${environment}|`);
+	if (
+		userData.length === v2.length + 2 * KEY_BYTES &&
+		equalBytes(userData.subarray(0, v2.length), v2)
+	)
+		return {
+			publicKey: userData.slice(v2.length, v2.length + KEY_BYTES),
+			xwingSha256: userData.slice(v2.length + KEY_BYTES),
+		};
+	throw new AttestationRefusal(
+		"doc_key",
+		`user_data does not name a ${environment} key: ${new TextDecoder().decode(userData.subarray(0, 40))}`,
+	);
+}
+
+export const keyInUserData = (userData: Bytes, environment: string): Bytes =>
+	keysInUserData(userData, environment).publicKey;
+
+export async function withXWingKey(
+	key: AttestedKey,
+	listed: readonly string[],
+): Promise<AttestedKey> {
+	const { xwingSha256 } = key;
+	if (!xwingSha256) return key;
+	for (const text of listed) {
+		const publicKey = fromBase64(text);
+		if (
+			publicKey?.length !== XWING_PUBLIC_KEY_BYTES ||
+			!equalBytes(await sha256Bytes(publicKey), xwingSha256)
+		)
+			continue;
+		return { ...key, xwing: { publicKey, keyId: await keyIdOf(publicKey) } };
+	}
+	return key;
 }
 
 export function checkFresh(issuedAt: number, now: number) {
@@ -197,7 +242,7 @@ export async function verifyNitroDocument(
 	}
 	report?.({ step: "build", pin, pcrs: pcrsOf });
 
-	const publicKey = keyInUserData(
+	const { publicKey, xwingSha256 } = keysInUserData(
 		bytesAt(payload, "user_data"),
 		expect.environment,
 	);
@@ -208,6 +253,7 @@ export async function verifyNitroDocument(
 		publicKey,
 		keyId: await keyIdOf(publicKey),
 		issuedAt,
+		...(xwingSha256 && { xwingSha256 }),
 		pcrs: pcrsOf,
 		moduleId: typeof moduleId === "string" ? moduleId : null,
 		tlsKey: tlsKey instanceof Uint8Array ? tlsKey : null,

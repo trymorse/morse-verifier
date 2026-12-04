@@ -80,6 +80,7 @@ export const CONTENT_HEADERS = new Map(
 		"X-E2EE-Nonce",
 		"X-E2EE-Timestamp",
 		"X-E2EE-Algo",
+		"X-E2EE-Request-Key",
 		"X-Client-Pub-Key",
 		"X-Model-Pub-Key",
 		"X-Signing-Algo",
@@ -145,6 +146,7 @@ export const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
 export const attestationReply = z.object({
 	object: z.literal("proxy_attestation"),
 	instances: z.array(z.string()),
+	xwing_public_keys: z.array(z.string()).optional(),
 });
 
 /** The 421, in the clear, when no enclave behind the relay holds a key the seal names. It lists the
@@ -152,6 +154,7 @@ export const attestationReply = z.object({
 export const sealedKeyUnknown = z.object({
 	error: z.object({ code: z.literal("sealed_key_unknown") }),
 	instances: z.array(z.string()),
+	xwing_public_keys: z.array(z.string()).optional(),
 });
 
 /** The enclave's sealed 400 when the seal's ts is over 2 minutes off its clock, which it names. */

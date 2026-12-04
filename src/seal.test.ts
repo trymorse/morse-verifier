@@ -13,8 +13,14 @@ import {
 	keyIdOf,
 	openReply,
 	SealedReplyError,
+	sealKeysOf,
 	sealRequest,
+	XWING_DRAW_BYTES,
+	xwingDecapsulate,
+	xwingEncapsulate,
+	xwingPublicKey,
 } from "./seal.ts";
+import { enclaveXWingKey, keyIdsOf } from "./testing/opener.ts";
 import { sealVectors } from "./testing/seal_vectors.ts";
 
 const vectors = sealVectors() as {
@@ -277,5 +283,206 @@ describe("RFC 9180's base-mode vector for X25519, HKDF-SHA256, and AES-256-GCM",
 		expect(
 			hex(hpkeExport(keys.exporterSecret, unhex(x.exporter_context), x.L)),
 		).toBe(x.exported_value);
+	});
+});
+
+const xwing = JSON.parse(
+	readFileSync(
+		new URL("./testdata/xwing_vectors.json", import.meta.url),
+		"utf8",
+	),
+) as {
+	suite: Record<string, string>;
+	dev_derivation: {
+		xwing_seed: string;
+		xwing_public_key: string;
+		xwing_key_id: string;
+	};
+	recipients: { seed: string; public_key: string; key_id: string }[];
+	requests: {
+		name: string;
+		recipients: number[];
+		cek: string;
+		head: Record<string, unknown> & { body_len: number };
+		body: string;
+		sealed: string;
+		entries: { key_id: string; enc: string; wrapped: string }[];
+	}[];
+};
+
+describe("the backend's X-Wing vectors", () => {
+	it("fix the suite this seals with", () => {
+		expect(xwing.suite).toMatchObject({
+			kem: "MLKEM768-X25519 (X-Wing, 0x647a)",
+			kdf: "HKDF-SHA256",
+			aead: "AES-256-GCM",
+			cek_info: "morse-seal-v1 cek",
+			enc_bytes: "1120",
+			public_key_bytes: "1216",
+			version: "2",
+		});
+	});
+
+	it("derive each public key from its seed, and name it by the first 8 bytes of its SHA-256", async () => {
+		for (const r of [
+			...xwing.recipients,
+			{
+				seed: xwing.dev_derivation.xwing_seed,
+				public_key: xwing.dev_derivation.xwing_public_key,
+				key_id: xwing.dev_derivation.xwing_key_id,
+			},
+		]) {
+			const pub = xwingPublicKey(unhex(r.seed));
+			expect(hex(pub)).toBe(r.public_key);
+			expect(pub).toHaveLength(1216);
+			expect(hex(await keyIdOf(pub))).toBe(r.key_id);
+		}
+	});
+
+	describe.each(xwing.requests)("the request $name", (v) => {
+		it("lays out as version 2, one entry of kid, a 1,120-byte enc, and a 48-byte wrapped key per recipient", () => {
+			const sealed = unhex(v.sealed);
+			expect(sealed[0]).toBe(2);
+			expect(sealed[1]).toBe(v.recipients.length);
+			expect(keyIdsOf(sealed)).toEqual(
+				v.recipients.map((i) => xwing.recipients[i].key_id),
+			);
+			const entrySize = 8 + 1120 + 48;
+			expect(v.entries.map((e) => e.enc.length / 2)).toEqual(
+				v.recipients.map(() => 1120),
+			);
+			for (const [n, e] of v.entries.entries())
+				expect(
+					hex(sealed.subarray(2 + n * entrySize, 2 + (n + 1) * entrySize)),
+				).toBe(e.key_id + e.enc + e.wrapped);
+		});
+
+		it("opens with each key it names, to the head, body, and CEK Go sealed, and not with another", async () => {
+			for (const [i, r] of xwing.recipients.entries()) {
+				const opened = await enclaveXWingKey(unhex(r.seed)).open(
+					unhex(v.sealed),
+				);
+				if (!v.recipients.includes(i)) {
+					expect(opened).toBeUndefined();
+					continue;
+				}
+				expect(opened?.head).toEqual(v.head);
+				expect(hex(opened?.body ?? new Uint8Array())).toBe(v.body);
+				expect(hex(opened?.cek ?? new Uint8Array())).toBe(v.cek);
+			}
+		});
+
+		it("is what this seals to the same keys, in everything but the encapsulations Go drew", async () => {
+			const { body_len, ...head } = v.head;
+			const keys = v.recipients.map((i) => ({
+				publicKey: unhex(xwing.recipients[i].public_key),
+				keyId: unhex(xwing.recipients[i].key_id),
+			}));
+			const { sealed } = await sealRequest(
+				keys,
+				head as unknown as Parameters<typeof sealRequest>[1],
+				unhex(v.body),
+				{
+					cek: unhex(v.cek),
+					ephemeral: keys.map(() => new Uint8Array(XWING_DRAW_BYTES).fill(7)),
+				},
+			);
+			expect(body_len).toBe(unhex(v.body).length);
+			expect(sealed).toHaveLength(unhex(v.sealed).length);
+			expect(hex(sealed.subarray(0, 2))).toBe(
+				hex(unhex(v.sealed).subarray(0, 2)),
+			);
+			expect(keyIdsOf(sealed)).toEqual(keyIdsOf(unhex(v.sealed)));
+			for (const [i, r] of v.recipients.entries()) {
+				const opened = await enclaveXWingKey(
+					unhex(xwing.recipients[r].seed),
+				).open(sealed);
+				expect(opened?.head).toEqual(v.head);
+				expect(hex(opened?.cek ?? new Uint8Array())).toBe(v.cek);
+				expect(i).toBeLessThan(keys.length);
+			}
+		});
+	});
+
+	it("encapsulates to a key so that its seed decapsulates to the same 32 bytes", () => {
+		const r = xwing.recipients[0];
+		const sent = xwingEncapsulate(
+			unhex(r.public_key),
+			new Uint8Array(XWING_DRAW_BYTES).fill(3),
+		);
+		expect(sent.enc).toHaveLength(1120);
+		expect(sent.sharedSecret).toHaveLength(32);
+		expect(hex(xwingDecapsulate(sent.enc, unhex(r.seed)))).toBe(
+			hex(sent.sharedSecret),
+		);
+	});
+});
+
+describe("a request's version", () => {
+	const head = {
+		method: "POST",
+		path: "/v1/chat/completions",
+		headers: {},
+		ts: 1792216730,
+	};
+	const x25519Key = async () => {
+		const publicKey = x25519.getPublicKey(
+			x25519.utils.randomSecretKey(),
+		) as Bytes;
+		return { publicKey, keyId: await keyIdOf(publicKey) };
+	};
+	const xwingKey = async () => {
+		const seed = crypto.getRandomValues(new Uint8Array(32));
+		const publicKey = xwingPublicKey(seed);
+		return { seed, publicKey, keyId: await keyIdOf(publicKey) };
+	};
+
+	it("is 1 when every key is X25519, and the old enclave's key still opens it", async () => {
+		const [a, b] = [await x25519Key(), await x25519Key()];
+		const { sealed } = await sealRequest([a, b], head, new Uint8Array());
+		expect(sealed[0]).toBe(1);
+		expect(keyIdsOf(sealed)).toEqual([hex(a.keyId), hex(b.keyId)]);
+	});
+
+	it("is 2 when every key is X-Wing, with the default draws", async () => {
+		const [a, b] = [await xwingKey(), await xwingKey()];
+		const body = new TextEncoder().encode("{}") as Bytes;
+		const { sealed, cek } = await sealRequest([a, b], head, body);
+		expect(sealed[0]).toBe(2);
+		for (const k of [a, b]) {
+			const opened = await enclaveXWingKey(k.seed).open(sealed);
+			expect(hex(opened?.cek ?? new Uint8Array())).toBe(hex(cek));
+			expect(opened?.body).toEqual(body);
+		}
+	});
+
+	it("is an error for keys of both kinds, as the backend's seal refuses them, and for a key of neither", async () => {
+		const [a, b] = [await x25519Key(), await xwingKey()];
+		await expect(sealRequest([a, b], head, new Uint8Array())).rejects.toThrow(
+			/not all X25519 or all X-Wing/,
+		);
+		await expect(
+			sealRequest(
+				[{ publicKey: new Uint8Array(33), keyId: new Uint8Array(8) }],
+				head,
+				new Uint8Array(),
+			),
+		).rejects.toThrow(/neither 32 bytes nor an X-Wing key/);
+	});
+
+	it("is chosen by sealKeysOf: X-Wing when every key has its half, else X25519", async () => {
+		const [a, b] = [await x25519Key(), await x25519Key()];
+		const xa = await xwingKey();
+		const xb = await xwingKey();
+		const both = [
+			{ ...a, xwing: xa },
+			{ ...b, xwing: xb },
+		];
+		expect(sealKeysOf(both).map((k) => k.publicKey.length)).toEqual([
+			1216, 1216,
+		]);
+		const one = [{ ...a, xwing: xa }, b];
+		expect(sealKeysOf(one).map((k) => k.publicKey.length)).toEqual([32, 32]);
+		expect(sealKeysOf(one)[0]).not.toHaveProperty("xwing");
 	});
 });

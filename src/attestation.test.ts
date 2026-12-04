@@ -7,6 +7,7 @@ import {
 } from "./attestation.ts";
 import { type Bytes, hex, toBase64 } from "./bytes.ts";
 import { NITRO_ROOT } from "./nitro_root.ts";
+import { xwingPublicKey } from "./seal.ts";
 import {
 	type DocumentOptions,
 	forgeNitro,
@@ -177,5 +178,51 @@ describe("verifyInstances", () => {
 		expect(
 			await checkOf([await document({ userData: new Uint8Array(8) })]),
 		).toBe("doc_key");
+	});
+});
+
+describe("verifyInstances with the relay's X-Wing keys", () => {
+	const xwing = () =>
+		xwingPublicKey(crypto.getRandomValues(new Uint8Array(32)));
+
+	it("holds each instance's X-Wing key whose SHA-256 its document attests, a stand-in's too, whatever the listing's order", async () => {
+		const [ka, kb] = [xwing(), xwing()];
+		const [a, b] = [newKey(), newKey()];
+		const { keys } = await verifyInstances(
+			[
+				standIn({ publicKey: a, xwingPublicKey: ka, timestamp: now - MINUTE }),
+				standIn({
+					publicKey: b,
+					xwingPublicKey: kb,
+					timestamp: now - 2 * MINUTE,
+				}),
+			],
+			dev,
+			now,
+			[toBase64(kb), "", toBase64(ka)],
+		);
+		expect(
+			keys.map((k) => hex(k.xwing?.publicKey ?? new Uint8Array())),
+		).toEqual([hex(ka), hex(kb)]);
+		expect(keys.map((k) => hex(k.publicKey))).toEqual([hex(a), hex(b)]);
+	});
+
+	it("holds none for a version 1 document, or a listing that offers a key its document does not attest", async () => {
+		const [attested, forged] = [xwing(), xwing()];
+		const { keys } = await verifyInstances(
+			[
+				standIn({ publicKey: newKey(), timestamp: now }),
+				standIn({
+					publicKey: newKey(),
+					xwingPublicKey: attested,
+					timestamp: now - MINUTE,
+				}),
+			],
+			dev,
+			now,
+			[toBase64(forged)],
+		);
+		expect(keys.map((k) => k.xwing)).toEqual([undefined, undefined]);
+		expect(keys[1].xwingSha256).toBeDefined();
 	});
 });

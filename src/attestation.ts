@@ -4,10 +4,11 @@ import {
 	type AttestedKey,
 	checkFresh,
 	type Expectation,
-	keyInUserData,
+	keysInUserData,
 	MAX_AGE_MS,
 	type NitroStep,
 	verifyNitroDocument,
+	withXWingKey,
 } from "./nitro.ts";
 import { UnpinnedError } from "./pins.ts";
 import { AttestationRefusal, type ProxyCheck } from "./refusal.ts";
@@ -74,11 +75,15 @@ async function verifyStandIn(
 	const userData = fromBase64(read.data.user_data);
 	if (!userData) throw new Error("the stand-in's user_data is not base64");
 	checkFresh(read.data.timestamp, now);
-	const publicKey = keyInUserData(userData, trust.environment);
+	const { publicKey, xwingSha256 } = keysInUserData(
+		userData,
+		trust.environment,
+	);
 	return {
 		publicKey,
 		keyId: await keyIdOf(publicKey),
 		issuedAt: read.data.timestamp,
+		...(xwingSha256 && { xwingSha256 }),
 	};
 }
 
@@ -111,9 +116,12 @@ export async function verifyInstances(
 	instances: readonly string[],
 	trust: ProxyTrustAnchors,
 	now = Date.now(),
+	xwingKeys: readonly string[] = [],
 ): Promise<ProxyKeys> {
 	const results = await Promise.allSettled(
-		instances.map(async (i) => (await proveInstance(i, trust, now)).key),
+		instances.map(async (i) =>
+			withXWingKey((await proveInstance(i, trust, now)).key, xwingKeys),
+		),
 	);
 	const refusals: Error[] = [];
 	const proven: AttestedKey[] = [];

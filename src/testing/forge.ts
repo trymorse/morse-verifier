@@ -1,7 +1,8 @@
+import { sha256 } from "@noble/hashes/sha2.js";
 import { KeyUsageFlags } from "@peculiar/asn1-x509";
 import { type Bytes, concat, enc, toBase64, unhex } from "../bytes.ts";
 import { encodeCborArray } from "../cbor.ts";
-import { USER_DATA_PREFIX } from "../nitro.ts";
+import { USER_DATA_PREFIX, USER_DATA_PREFIX_XWING } from "../nitro.ts";
 import type { PinnedImage } from "../pins.ts";
 import { parseCert } from "../x509.ts";
 import { issue, party } from "./certs.ts";
@@ -45,6 +46,19 @@ function cbor(v: Value): Bytes {
 	]);
 }
 
+export const userDataOf = (
+	environment: string,
+	publicKey: Bytes,
+	xwingPublicKey?: Bytes,
+): Bytes =>
+	xwingPublicKey
+		? concat([
+				enc.encode(`${USER_DATA_PREFIX_XWING}${environment}|`),
+				publicKey,
+				sha256(xwingPublicKey),
+			])
+		: concat([enc.encode(`${USER_DATA_PREFIX}${environment}|`), publicKey]);
+
 export const PCR = {
 	pcr0: "a0".repeat(48),
 	pcr1: "a1".repeat(48),
@@ -64,6 +78,7 @@ export const pinOf = (o: Partial<PinnedImage> = {}): PinnedImage => ({
 export interface DocumentOptions {
 	timestamp: number;
 	publicKey: Bytes;
+	xwingPublicKey?: Bytes;
 	environment?: string;
 	userData?: Bytes;
 	pcrs?: { pcr0: string; pcr1: string; pcr2: string };
@@ -118,10 +133,7 @@ export async function forgeNitro(now = new Date()) {
 				[
 					"user_data",
 					o.userData ??
-						concat([
-							enc.encode(`${USER_DATA_PREFIX}${o.environment ?? "dev"}|`),
-							o.publicKey,
-						]),
+						userDataOf(o.environment ?? "dev", o.publicKey, o.xwingPublicKey),
 				],
 				["nonce", null],
 			]),
@@ -148,6 +160,7 @@ export async function forgeNitro(now = new Date()) {
 export const standIn = (o: {
 	environment?: string;
 	publicKey: Bytes;
+	xwingPublicKey?: Bytes;
 	timestamp: number;
 }) =>
 	toBase64(
@@ -158,10 +171,7 @@ export const standIn = (o: {
 					"not an AWS Nitro attestation: this proxy runs outside an enclave",
 				environment: o.environment ?? "dev",
 				user_data: toBase64(
-					concat([
-						enc.encode(`${USER_DATA_PREFIX}${o.environment ?? "dev"}|`),
-						o.publicKey,
-					]),
+					userDataOf(o.environment ?? "dev", o.publicKey, o.xwingPublicKey),
 				),
 				timestamp: o.timestamp,
 			}),

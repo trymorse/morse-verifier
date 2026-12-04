@@ -1,6 +1,7 @@
 import { x25519 } from "@noble/curves/ed25519.js";
 import { expand, extract } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
 import { z } from "zod";
 import {
 	type Bytes,
@@ -16,12 +17,14 @@ export const SEALED_CONTENT_TYPE = "application/morse-sealed";
 export const MAX_KEYS = 4;
 const MAX_HEAD = 8 << 10;
 const VERSION = 1;
+const VERSION_XWING = 2;
 const PAD = 1024;
 const TAG = 16;
 export const CEK_INFO = enc.encode("morse-seal-v1 cek");
 const REPLY_KEY_INFO = enc.encode("morse-seal-v1 reply key");
 const REPLY_NONCE_INFO = enc.encode("morse-seal-v1 reply nonce");
 const SALT = 32;
+export const CEK_BYTES = 32;
 const FRAME_HEAD = 5;
 
 export async function keyIdOf(publicKey: Bytes): Promise<Bytes> {
@@ -42,6 +45,11 @@ export function newestKeys(keys: readonly AttestedKey[]): AttestedKey[] {
 		.sort((a, b) => b.issuedAt - a.issuedAt)
 		.slice(0, MAX_KEYS);
 }
+
+export const XWING_PUBLIC_KEY_BYTES = 1216;
+export const XWING_SEED_BYTES = 32;
+export const XWING_ENC_BYTES = 1120;
+export const XWING_DRAW_BYTES = 64;
 
 export interface SealKey {
 	readonly publicKey: Bytes;
@@ -107,6 +115,34 @@ const aes = (key: Uint8Array, usage: KeyUsage) =>
 		usage,
 	]);
 
+// why: draft-ietf-hpke-pq runs X-Wing (KEM 0x647a) as an HPKE KEM whose shared secret is its
+// combiner's 32 bytes used as they are, with no ExtractAndExpand, so only the suite id differs.
+const HPKE_SUITE_XWING = concat([
+	enc.encode("HPKE"),
+	i2osp2(0x647a),
+	i2osp2(0x0001),
+	i2osp2(0x0002),
+]);
+
+function schedule(
+	suite: Bytes,
+	shared: Uint8Array,
+	info: Bytes,
+): { key: Uint8Array; nonce: Uint8Array; exporterSecret: Uint8Array } {
+	const empty = new Uint8Array();
+	const context = concat([
+		Uint8Array.of(0),
+		labeledExtract(suite, empty, "psk_id_hash", empty),
+		labeledExtract(suite, empty, "info_hash", info),
+	]);
+	const secret = labeledExtract(suite, new Uint8Array(shared), "secret", empty);
+	return {
+		key: labeledExpand(suite, secret, "key", context, 32),
+		nonce: labeledExpand(suite, secret, "base_nonce", context, 12),
+		exporterSecret: labeledExpand(suite, secret, "exp", context, 32),
+	};
+}
+
 /** RFC 9180's base-mode key schedule for DHKEM(X25519): the AEAD key, its base nonce, and the
  * secret the context exports from. */
 export function hpkeKeys(
@@ -115,10 +151,9 @@ export function hpkeKeys(
 	recipient: Bytes,
 	info: Bytes,
 ): { key: Uint8Array; nonce: Uint8Array; exporterSecret: Uint8Array } {
-	const empty = new Uint8Array();
 	const eaePrk = labeledExtract(
 		KEM_SUITE,
-		empty,
+		new Uint8Array(),
 		"eae_prk",
 		new Uint8Array(dh),
 	);
@@ -129,23 +164,34 @@ export function hpkeKeys(
 		concat([encapsulated, recipient]),
 		32,
 	);
-	const context = concat([
-		Uint8Array.of(0),
-		labeledExtract(HPKE_SUITE, empty, "psk_id_hash", empty),
-		labeledExtract(HPKE_SUITE, empty, "info_hash", info),
-	]);
-	const secret = labeledExtract(
-		HPKE_SUITE,
-		new Uint8Array(shared),
-		"secret",
-		empty,
+	return schedule(HPKE_SUITE, shared, info);
+}
+
+export const hpkeKeysXWing = (sharedSecret: Uint8Array, info: Bytes) =>
+	schedule(HPKE_SUITE_XWING, sharedSecret, info);
+
+export const xwingPublicKey = (seed: Bytes): Bytes =>
+	new Uint8Array(ml_kem768_x25519.getPublicKey(seed));
+
+export const newXWingSeed = (): Bytes =>
+	crypto.getRandomValues(new Uint8Array(XWING_SEED_BYTES));
+
+export function xwingEncapsulate(
+	recipient: Bytes,
+	draw: Bytes,
+): { enc: Bytes; sharedSecret: Bytes } {
+	const { cipherText, sharedSecret } = ml_kem768_x25519.encapsulate(
+		recipient,
+		draw,
 	);
 	return {
-		key: labeledExpand(HPKE_SUITE, secret, "key", context, 32),
-		nonce: labeledExpand(HPKE_SUITE, secret, "base_nonce", context, 12),
-		exporterSecret: labeledExpand(HPKE_SUITE, secret, "exp", context, 32),
+		enc: new Uint8Array(cipherText),
+		sharedSecret: new Uint8Array(sharedSecret),
 	};
 }
+
+export const xwingDecapsulate = (encapsulated: Bytes, seed: Bytes): Bytes =>
+	new Uint8Array(ml_kem768_x25519.decapsulate(encapsulated, seed));
 
 /** RFC 9180's Export (5.3): `length` bytes for `exporterContext` from a context's secret. */
 export const hpkeExport = (
@@ -164,23 +210,30 @@ export function hpkeNonce(base: Uint8Array, seq: number): Bytes {
 	return nonce;
 }
 
-/** RFC 9180 base-mode single-shot seal, as Go's crypto/hpke Sender.Seal makes it. */
 async function hpkeSeal(
 	recipient: Bytes,
-	ephemeral: Bytes,
+	draw: Bytes,
 	aad: Bytes,
 	plaintext: Bytes,
 ): Promise<{ enc: Bytes; ct: Bytes }> {
-	const encapsulated = new Uint8Array(x25519.getPublicKey(ephemeral));
-	const { key, nonce } = hpkeKeys(
-		x25519.getSharedSecret(ephemeral, recipient),
-		encapsulated,
-		recipient,
-		CEK_INFO,
-	);
+	let encapsulated: Bytes;
+	let derived: { key: Uint8Array; nonce: Uint8Array };
+	if (recipient.length === XWING_PUBLIC_KEY_BYTES) {
+		const sealed = xwingEncapsulate(recipient, draw);
+		encapsulated = sealed.enc;
+		derived = hpkeKeysXWing(sealed.sharedSecret, CEK_INFO);
+	} else {
+		encapsulated = new Uint8Array(x25519.getPublicKey(draw));
+		derived = hpkeKeys(
+			x25519.getSharedSecret(draw, recipient),
+			encapsulated,
+			recipient,
+			CEK_INFO,
+		);
+	}
 	const ct = await crypto.subtle.encrypt(
-		{ name: "AES-GCM", iv: new Uint8Array(nonce), additionalData: aad },
-		await aes(key, "encrypt"),
+		{ name: "AES-GCM", iv: new Uint8Array(derived.nonce), additionalData: aad },
+		await aes(derived.key, "encrypt"),
 		plaintext,
 	);
 	return { enc: encapsulated, ct: new Uint8Array(ct) };
@@ -233,17 +286,47 @@ export function innerPlaintext(headBytes: Bytes, body: Bytes): Bytes {
 
 const random = (n: number) => crypto.getRandomValues(new Uint8Array(n));
 
+function versionOf(keys: readonly SealKey[]): number {
+	if (
+		keys.some(
+			(k) =>
+				k.publicKey.length !== 32 &&
+				k.publicKey.length !== XWING_PUBLIC_KEY_BYTES,
+		)
+	)
+		throw new Error("a seal key is neither 32 bytes nor an X-Wing key");
+	const xwing = keys.filter(
+		(k) => k.publicKey.length === XWING_PUBLIC_KEY_BYTES,
+	).length;
+	if (xwing !== 0 && xwing !== keys.length)
+		throw new Error("the keys are not all X25519 or all X-Wing");
+	return xwing === 0 ? VERSION : VERSION_XWING;
+}
+
+export function sealKeysOf(
+	keys: readonly (SealKey & { readonly xwing?: SealKey })[],
+): SealKey[] {
+	return keys.every((k) => k.xwing)
+		? keys.map((k) => k.xwing as SealKey)
+		: keys.map(({ publicKey, keyId }) => ({ publicKey, keyId }));
+}
+
 export async function sealRequest(
 	keys: readonly SealKey[],
 	head: InnerHead,
 	body: Bytes,
 	draws: Draws = {
-		cek: random(32),
-		ephemeral: keys.map(() => x25519.utils.randomSecretKey() as Bytes),
+		cek: random(CEK_BYTES),
+		ephemeral: keys.map((k) =>
+			k.publicKey.length === XWING_PUBLIC_KEY_BYTES
+				? random(XWING_DRAW_BYTES)
+				: (x25519.utils.randomSecretKey() as Bytes),
+		),
 	},
 ): Promise<{ sealed: Bytes; cek: Bytes }> {
 	if (keys.length < 1 || keys.length > MAX_KEYS)
 		throw new Error(`sealing to ${keys.length} keys, not 1 to ${MAX_KEYS}`);
+	const version = versionOf(keys);
 	const headBytes = headJson(head, body.length);
 	if (headBytes.length > MAX_HEAD) throw new HeadTooLarge(headBytes.length);
 	const entries = await Promise.all(
@@ -257,7 +340,7 @@ export async function sealRequest(
 			return concat([k.keyId, encapsulated, ct]);
 		}),
 	);
-	const aad = concat([Uint8Array.of(VERSION, keys.length), ...entries]);
+	const aad = concat([Uint8Array.of(version, keys.length), ...entries]);
 	const ct = await crypto.subtle.encrypt(
 		{ name: "AES-GCM", iv: new Uint8Array(12), additionalData: aad },
 		await aes(draws.cek, "encrypt"),
@@ -360,24 +443,48 @@ export interface OpenedReply {
 	readonly body: ReadableStream<Uint8Array<ArrayBuffer>>;
 }
 
+async function openFirst(
+	ceks: readonly Bytes[],
+	salt: Bytes,
+	ciphertext: Bytes,
+) {
+	let refused: unknown;
+	for (const cek of ceks) {
+		const keys = await frameKeys(cek, salt);
+		try {
+			return { keys, first: await openFrame(keys, 0, ciphertext) };
+		} catch (e) {
+			refused = e;
+		}
+	}
+	throw refused;
+}
+
+// why: `others` are further keys the reply may be sealed under. Its first frame picks one from a
+// single read of `body`, so cancelling the opened reply still reaches the source.
 export async function openReply(
 	body: ReadableStream<Uint8Array>,
 	cek: Bytes,
+	...others: Bytes[]
 ): Promise<OpenedReply> {
 	const reader = byteReader(body);
 	const salt = await reader.read(SALT);
 	if (!salt) throw new SealedReplyCut("the reply ends before its salt");
-	const keys = await frameKeys(cek, salt);
-	let index = 0;
-	const next = async () => {
+	const frame = async () => {
 		const size = await reader.read(4);
 		const ciphertext =
 			size && (await reader.read(new DataView(size.buffer).getUint32(0)));
 		if (!ciphertext)
 			throw new SealedReplyCut("the reply ends before its final frame");
-		return openFrame(keys, index++, ciphertext);
+		return ciphertext;
 	};
-	const first = await next();
+	const { keys, first } = await openFirst(
+		[cek, ...others],
+		salt,
+		await frame(),
+	);
+	let index = 1;
+	const next = async () => openFrame(keys, index++, await frame());
 	let head: z.infer<typeof replyHead>;
 	try {
 		head = replyHead.parse(JSON.parse(new TextDecoder().decode(first.data)));

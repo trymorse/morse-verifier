@@ -1,11 +1,17 @@
 import { readFileSync } from "node:fs";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { beforeAll, describe, expect, it } from "vitest";
-import { type Bytes, fromBase64, hex, sha256Bytes } from "./bytes.ts";
-import { type NitroStep, verifyNitroDocument } from "./nitro.ts";
+import { type Bytes, fromBase64, hex, sha256Bytes, toBase64 } from "./bytes.ts";
+import {
+	keysInUserData,
+	type NitroStep,
+	verifyNitroDocument,
+	withXWingKey,
+} from "./nitro.ts";
 import { NITRO_ROOT } from "./nitro_root.ts";
 import { type PinnedImage, parseEnclavePins } from "./pins.ts";
-import { forgeNitro, PCR, pinOf } from "./testing/forge.ts";
+import { xwingPublicKey } from "./seal.ts";
+import { forgeNitro, PCR, pinOf, userDataOf } from "./testing/forge.ts";
 
 const MINUTE = 60_000;
 
@@ -213,7 +219,83 @@ describe("a forged document under a test root", () => {
 		expect(key.issuedAt).toBe(now - MINUTE);
 	});
 
+	it("names the X-Wing key a version 2 document attests by its SHA-256, beside the same X25519 key and id", async () => {
+		const xwing = xwingPublicKey(crypto.getRandomValues(new Uint8Array(32)));
+		const key = await check(
+			await forge.document({
+				timestamp: now - MINUTE,
+				publicKey,
+				xwingPublicKey: xwing,
+			}),
+		);
+		expect(hex(key.publicKey)).toBe(hex(publicKey));
+		expect(hex(key.keyId)).toBe(
+			hex((await sha256Bytes(publicKey)).slice(0, 8)),
+		);
+		expect(hex(key.xwingSha256 ?? new Uint8Array())).toBe(
+			hex(await sha256Bytes(xwing)),
+		);
+		expect(key.xwing).toBeUndefined();
+		const v1 = await check(
+			await forge.document({ timestamp: now - MINUTE, publicKey }),
+		);
+		expect(v1.xwingSha256).toBeUndefined();
+	});
+
+	it("offers the X-Wing key only to one whose hash the document attests", async () => {
+		const xwing = xwingPublicKey(crypto.getRandomValues(new Uint8Array(32)));
+		const other = xwingPublicKey(crypto.getRandomValues(new Uint8Array(32)));
+		const key = await check(
+			await forge.document({
+				timestamp: now - MINUTE,
+				publicKey,
+				xwingPublicKey: xwing,
+			}),
+		);
+		const held = await withXWingKey(key, [
+			"",
+			toBase64(other),
+			toBase64(xwing),
+		]);
+		expect(hex(held.xwing?.publicKey ?? new Uint8Array())).toBe(hex(xwing));
+		expect(hex(held.xwing?.keyId ?? new Uint8Array())).toBe(
+			hex((await sha256Bytes(xwing)).slice(0, 8)),
+		);
+		for (const listed of [
+			[],
+			[""],
+			[toBase64(other)],
+			["not base64!"],
+			[toBase64(xwing.slice(1))],
+		])
+			expect((await withXWingKey(key, listed)).xwing).toBeUndefined();
+		const v1 = await check(
+			await forge.document({ timestamp: now - MINUTE, publicKey }),
+		);
+		expect((await withXWingKey(v1, [toBase64(xwing)])).xwing).toBeUndefined();
+	});
+
 	it.each([
+		[
+			"a version 2 document whose user_data is a byte short",
+			{ userData: userDataOf("dev", publicKey, publicKey).slice(1) },
+			/user_data does not name a dev key/,
+		],
+		[
+			"a version 2 document of the other environment",
+			{ environment: "prod", xwingPublicKey: publicKey },
+			/user_data does not name a dev key/,
+		],
+		[
+			"a version 1 prefix with a version 2 body",
+			{
+				userData: new Uint8Array([
+					...userDataOf("dev", publicKey),
+					...new Uint8Array(32),
+				]),
+			},
+			/user_data does not name a dev key/,
+		],
 		[
 			"a document of the other environment",
 			{ environment: "prod" },
@@ -251,5 +333,29 @@ describe("a forged document under a test root", () => {
 		await expect(
 			check(await forge.document({ timestamp: now - MINUTE, publicKey, ...o })),
 		).rejects.toThrow(reason);
+	});
+});
+
+describe("user_data", () => {
+	const key = new Uint8Array(32).fill(1) as Bytes;
+	const hash = new Uint8Array(32).fill(2) as Bytes;
+
+	it("reads version 1, and version 2 with its hash, as the backend's KeysInUserData does", () => {
+		expect(hex(keysInUserData(userDataOf("prod", key), "prod").publicKey)).toBe(
+			hex(key),
+		);
+		const text = new TextEncoder();
+		const v2 = new Uint8Array([
+			...text.encode("morse-proxy-hpke-v2|prod|"),
+			...key,
+			...hash,
+		]);
+		const read = keysInUserData(v2, "prod");
+		expect(hex(read.publicKey)).toBe(hex(key));
+		expect(hex(read.xwingSha256 ?? new Uint8Array())).toBe(hex(hash));
+		expect(() => keysInUserData(v2, "dev")).toThrow(/does not name a dev key/);
+		expect(() => keysInUserData(v2.slice(0, -1), "prod")).toThrow(
+			/does not name/,
+		);
 	});
 });

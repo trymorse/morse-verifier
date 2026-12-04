@@ -4,11 +4,12 @@
 // each by hand.
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { type Bytes, fromBase64, hex, sha256Bytes } from "../bytes.ts";
+import { type Bytes, dec, fromBase64, hex, sha256Bytes } from "../bytes.ts";
 import { type Cbor, decodeCbor } from "../cbor.ts";
 import {
 	type AttestedDocument,
 	type NitroStep,
+	USER_DATA_PREFIX_XWING,
 	verifyNitroDocument,
 } from "../nitro.ts";
 import { NITRO_ROOT } from "../nitro_root.ts";
@@ -181,7 +182,14 @@ function peek(document: Bytes | undefined): {
 					: undefined,
 			publicKey:
 				userData instanceof Uint8Array && userData.length >= 32
-					? hex(userData.slice(-32))
+					? hex(
+							userData.length >= 64 &&
+								dec.decode(
+									userData.subarray(0, USER_DATA_PREFIX_XWING.length),
+								) === USER_DATA_PREFIX_XWING
+								? userData.slice(-64, -32)
+								: userData.slice(-32),
+						)
 					: undefined,
 			pcrs: {
 				pcr0: hex(pcrs.get(0) as Bytes),

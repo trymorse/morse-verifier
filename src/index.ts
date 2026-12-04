@@ -12,10 +12,13 @@ export {
 	checkFresh,
 	type Expectation,
 	keyInUserData,
+	keysInUserData,
 	MAX_AGE_MS,
 	type NitroStep,
 	USER_DATA_PREFIX,
+	USER_DATA_PREFIX_XWING,
 	verifyNitroDocument,
+	withXWingKey,
 } from "./nitro.ts";
 export { AWS_NITRO_ROOT_PEM, NITRO_ROOT } from "./nitro_root.ts";
 export {
@@ -34,6 +37,7 @@ export {
 	SEALED_CONTENT_TYPE,
 	SealedReplyCut,
 	SealedReplyError,
+	sealKeysOf,
 	sealRequest,
 } from "./seal.ts";
 export { type Cert, parseCert, parsePem, verifyChain } from "./x509.ts";
