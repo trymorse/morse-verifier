@@ -81,6 +81,7 @@ export const CONTENT_HEADERS = new Map(
 		"X-E2EE-Timestamp",
 		"X-E2EE-Algo",
 		"X-E2EE-Request-Key",
+		"X-E2EE-Prompt",
 		"X-Client-Pub-Key",
 		"X-Model-Pub-Key",
 		"X-Signing-Algo",
