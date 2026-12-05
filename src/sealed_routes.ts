@@ -8,6 +8,9 @@ import { z } from "zod";
 export const SEALED_PATTERNS = [
 	"POST /v1/chat/completions",
 	"POST /v1/chat/compact",
+	"POST /v1/messages",
+	"POST /v1/messages/count_tokens",
+	"POST /v1/responses",
 	"POST /v1/images/generations",
 	"POST /v1/videos",
 	"GET /v1/videos/{id}/content",
