@@ -11,7 +11,10 @@ npx @askmorse/verify                         # inference.trymorse.ai, the API ke
 npx @askmorse/verify api.morseinference.com  # the same door's second name
 npx @askmorse/verify backend.trymorse.ai     # the web app's host
 npx @askmorse/verify [host] [--release <name|commit>] [--rebuild] [--help] [--version]
+npx @askmorse/verify --receipt <bundle.json> [--pins <file>] [--env <prod|dev>] [--request-sha256 <hex>] [--response-sha256 <hex>] [--nonce <str>]
 ```
+
+For offline per-message enclave receipt verification (`--receipt`), the CLI verifies the bundle's Nitro NSM key attestation against AWS Nitro root G1 and Morse's signed PCR pins (from the bundle's Sigstore-signed `enclave_statement` or `--pins <file>`), then verifies the Ed25519 JCS receipt signature (`morse-receipt/1`) and optional expected wire hashes/nonce with zero network calls. In Node or browser code, import `verifyMorseReceipt` or `verifyMorseReceiptBundle`, or pass `onReceipt` to `attested({ onReceipt })` to receive `X-Morse-Receipt-Id` and exact inner wire SHA-256 hashes per reply.
 
 Pin a version from [npm's version list](https://www.npmjs.com/package/@askmorse/verify?activeTab=versions) to make the check reproducible.
 

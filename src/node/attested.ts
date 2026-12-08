@@ -8,6 +8,7 @@ import { type Bytes, hex } from "../bytes.ts";
 import { type AttestedDocument, MAX_AGE_MS } from "../nitro.ts";
 import { NITRO_ROOT } from "../nitro_root.ts";
 import type { Pcrs } from "../pins.ts";
+import { HEADER_MORSE_RECEIPT_ID, isMorseReceiptId } from "../receipt.ts";
 import {
 	HeadTooLarge,
 	MAX_KEYS,
@@ -42,8 +43,18 @@ type Fetch = (
 	init?: RequestInit,
 ) => Promise<Response>;
 
+export interface AttestedReceiptInfo {
+	readonly receiptId: string;
+	readonly requestSha256: string;
+	readonly responseSha256: string;
+	readonly url: string;
+	readonly method: string;
+	readonly status: number;
+}
+
 export interface AttestedOptions {
 	readonly origin?: string;
+	readonly onReceipt?: (info: AttestedReceiptInfo) => void | Promise<void>;
 }
 
 type Check = "Attestation" | "Allowed" | "Source";
@@ -454,6 +465,45 @@ async function opened(
 	);
 }
 
+interface SentRequest {
+	readonly body: Bytes;
+	readonly url: string;
+	readonly method: string;
+}
+
+function withReceiptHook(
+	reply: Response,
+	sent: SentRequest,
+	onReceipt: NonNullable<AttestedOptions["onReceipt"]>,
+): Response {
+	const receiptId = reply.headers.get(HEADER_MORSE_RECEIPT_ID)?.trim();
+	if (!receiptId || !isMorseReceiptId(receiptId) || !reply.body) return reply;
+	const [forCaller, forHash] = reply.body.tee();
+	void (async () => {
+		try {
+			const reqCopy = new Uint8Array(sent.body.byteLength);
+			reqCopy.set(sent.body);
+			const [reqDigest, resBytes] = await Promise.all([
+				crypto.subtle.digest("SHA-256", reqCopy),
+				new Response(forHash).arrayBuffer(),
+			]);
+			const resDigest = await crypto.subtle.digest("SHA-256", resBytes);
+			await onReceipt({
+				receiptId,
+				requestSha256: hex(new Uint8Array(reqDigest)),
+				responseSha256: hex(new Uint8Array(resDigest)),
+				url: sent.url,
+				method: sent.method,
+				status: reply.status,
+			});
+		} catch {}
+	})();
+	return new Response(forCaller, {
+		status: reply.status,
+		headers: reply.headers,
+	});
+}
+
 const MORSE_ORIGINS = [
 	"https://inference.trymorse.ai",
 	"https://api.morseinference.com",
@@ -478,21 +528,41 @@ function forOrigin(origin: string): Fetch {
 	return send;
 }
 
-async function eitherMorseOrigin(
-	input: string | URL | Request,
-	init?: RequestInit,
-): Promise<Response> {
-	const origin = new URL(input instanceof Request ? input.url : input).origin;
-	if (!(MORSE_ORIGINS as readonly string[]).includes(origin))
-		throw new Error(
-			`attested() sends only to ${MORSE_ORIGINS.join(" or ")}, and this request is to ${origin}, where your API key would go. Nothing was sent.`,
+export function wrapWithReceiptHook(
+	base: Fetch,
+	onReceipt?: AttestedOptions["onReceipt"],
+): Fetch {
+	if (!onReceipt) return base;
+	return async (input, init) => {
+		const req = new Request(input, init);
+		const bodyBytes = req.body
+			? new Uint8Array(await req.clone().arrayBuffer())
+			: new Uint8Array();
+		const reply = await base(req);
+		return withReceiptHook(
+			reply,
+			{ body: bodyBytes, url: req.url, method: req.method },
+			onReceipt,
 		);
-	return forOrigin(origin)(input, init);
+	};
+}
+
+function eitherMorseOrigin(onReceipt?: AttestedOptions["onReceipt"]): Fetch {
+	return async (input, init) => {
+		const origin = new URL(input instanceof Request ? input.url : input).origin;
+		if (!(MORSE_ORIGINS as readonly string[]).includes(origin))
+			throw new Error(
+				`attested() sends only to ${MORSE_ORIGINS.join(" or ")}, and this request is to ${origin}, where your API key would go. Nothing was sent.`,
+			);
+		return wrapWithReceiptHook(forOrigin(origin), onReceipt)(input, init);
+	};
 }
 
 /** A fetch that seals every request carrying content to Morse's verified enclave keys, passes the
  * relay's four plain GETs through, and throws for anything else. It needs git on PATH, to check
  * each image's source. Every call for an origin shares one fetch, with its keys and lookups. */
-export function attested({ origin }: AttestedOptions = {}): Fetch {
-	return origin === undefined ? eitherMorseOrigin : forOrigin(origin);
+export function attested({ origin, onReceipt }: AttestedOptions = {}): Fetch {
+	return origin === undefined
+		? eitherMorseOrigin(onReceipt)
+		: wrapWithReceiptHook(forOrigin(origin), onReceipt);
 }

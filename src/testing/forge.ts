@@ -87,6 +87,7 @@ export interface DocumentOptions {
 	signWith?: "leaf" | "stranger";
 	/** The document's public_key, the SPKI the enclave's TLS ends with. */
 	tlsKey?: Bytes;
+	nonce?: Bytes;
 	moduleId?: string;
 }
 
@@ -135,7 +136,7 @@ export async function forgeNitro(now = new Date()) {
 					o.userData ??
 						userDataOf(o.environment ?? "dev", o.publicKey, o.xwingPublicKey),
 				],
-				["nonce", null],
+				["nonce", o.nonce ?? null],
 			]),
 		);
 		const protectedHeader = cbor(new Map([[1, o.alg ?? -35]]));

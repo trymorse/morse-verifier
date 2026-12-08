@@ -129,11 +129,31 @@ export function checkFresh(issuedAt: number, now: number) {
 		);
 }
 
-export async function verifyNitroDocument(
+export interface AttestedReceiptKey {
+	readonly issuedAt: number;
+	readonly pcrs: Pcrs;
+	readonly moduleId: string | null;
+}
+
+interface VerifiedNitroEnvelope {
+	readonly payload: Cbor;
+	readonly issuedAt: number;
+	readonly pcrs: Pcrs;
+}
+
+async function verifyNitroEnvelope(
 	document: Bytes,
-	expect: Expectation,
-	report?: (step: NitroStep) => void,
-): Promise<AttestedDocument> {
+	expect: {
+		readonly environment: string;
+		readonly root: Cert;
+		readonly pins: readonly PinnedImage[];
+		readonly now?: number;
+	},
+	options?: {
+		readonly checkFreshness?: boolean;
+		readonly report?: (step: NitroStep) => void;
+	},
+): Promise<VerifiedNitroEnvelope> {
 	let sign1 = decodeCbor(document);
 	if (
 		!Array.isArray(sign1) &&
@@ -221,10 +241,16 @@ export async function verifyNitroDocument(
 			"doc_signature",
 			"the document's signature does not verify",
 		);
-	report?.({ step: "signed", issuedAt, chainLength: intermediates.length + 1 });
+	options?.report?.({
+		step: "signed",
+		issuedAt,
+		chainLength: intermediates.length + 1,
+	});
 
-	checkFresh(issuedAt, expect.now);
-	report?.({ step: "fresh", ageMs: expect.now - issuedAt });
+	if (options?.checkFreshness !== false && expect.now !== undefined) {
+		checkFresh(issuedAt, expect.now);
+		options?.report?.({ step: "fresh", ageMs: expect.now - issuedAt });
+	}
 
 	const pcrs = field(payload, "pcrs");
 	const pcr = (n: number) => hex(bytesAt(pcrs ?? null, n));
@@ -240,8 +266,55 @@ export async function verifyNitroDocument(
 					e instanceof Error ? e.message : String(e),
 				);
 	}
-	report?.({ step: "build", pin, pcrs: pcrsOf });
+	options?.report?.({ step: "build", pin, pcrs: pcrsOf });
+	return { payload, issuedAt, pcrs: pcrsOf };
+}
 
+export async function verifyNitroReceiptKeyDocument(
+	document: Bytes,
+	expectedNonce: Bytes,
+	expect: {
+		readonly environment: string;
+		readonly root: Cert;
+		readonly pins: readonly PinnedImage[];
+		readonly now?: number;
+	},
+	options?: { readonly checkFreshness?: boolean },
+): Promise<AttestedReceiptKey> {
+	const { payload, issuedAt, pcrs } = await verifyNitroEnvelope(
+		document,
+		expect,
+		options,
+	);
+	const nonce = field(payload, "nonce");
+	if (
+		!(nonce instanceof Uint8Array) ||
+		nonce.length !== expectedNonce.length ||
+		nonce.some((b, i) => b !== expectedNonce[i])
+	) {
+		throw new AttestationRefusal(
+			"doc_unreadable",
+			"attestation nonce does not bind receipt public key",
+		);
+	}
+	const moduleId = field(payload, "module_id");
+	return {
+		issuedAt,
+		pcrs,
+		moduleId: typeof moduleId === "string" ? moduleId : null,
+	};
+}
+
+export async function verifyNitroDocument(
+	document: Bytes,
+	expect: Expectation,
+	report?: (step: NitroStep) => void,
+): Promise<AttestedDocument> {
+	const { payload, issuedAt, pcrs } = await verifyNitroEnvelope(
+		document,
+		expect,
+		{ checkFreshness: true, ...(report && { report }) },
+	);
 	const { publicKey, xwingSha256 } = keysInUserData(
 		bytesAt(payload, "user_data"),
 		expect.environment,
@@ -254,7 +327,7 @@ export async function verifyNitroDocument(
 		keyId: await keyIdOf(publicKey),
 		issuedAt,
 		...(xwingSha256 && { xwingSha256 }),
-		pcrs: pcrsOf,
+		pcrs,
 		moduleId: typeof moduleId === "string" ? moduleId : null,
 		tlsKey: tlsKey instanceof Uint8Array ? tlsKey : null,
 	};
