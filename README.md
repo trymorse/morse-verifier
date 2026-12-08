@@ -9,7 +9,7 @@ This command checks that the enclaves serving Morse's API run code you can read.
 ```sh
 npx @askmorse/verify                         # inference.trymorse.ai, the API key door
 npx @askmorse/verify api.morseinference.com  # the same door's second name
-npx @askmorse/verify api.trymorse.ai         # the web app's host
+npx @askmorse/verify backend.trymorse.ai     # the web app's host
 npx @askmorse/verify [host] [--release <name|commit>] [--rebuild] [--help] [--version]
 ```
 
@@ -84,17 +84,17 @@ bash src/deploy/enclave/build.sh eif src.tar rebuild prod out
 jq .Measurements out/measurements.json
 ```
 
-**TLS** reports and never fails. It says whether your connection to `<host>:443` ended at a key a passing document names. On `api.trymorse.ai` it ends at AWS's load balancer. On `inference.trymorse.ai` it ends inside the enclave.
+**TLS** reports and never fails. It says whether your connection to `<host>:443` ended at a key a passing document names. On `backend.trymorse.ai` it ends at AWS's load balancer. On `inference.trymorse.ai` it ends inside the enclave.
 
 ```sh
-openssl s_client -connect api.trymorse.ai:443 -servername api.trymorse.ai </dev/null 2>/dev/null \
+openssl s_client -connect backend.trymorse.ai:443 -servername backend.trymorse.ai </dev/null 2>/dev/null \
   | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
 ```
 
 ## What it doesn't prove
 
 - **That every connection to the door ends in an enclave.** The TLS check covers only yours. Morse controls `trymorse.ai`'s DNS and could get another certificate for `inference.trymorse.ai`. That would show in Certificate Transparency logs, which morse-enclave's `check-door.py` watches, but plain OpenAI SDKs check neither CT nor attestation. Such a certificate can be detected, not prevented.
-- **That a request to `api.trymorse.ai` is private unless sealed.** TLS ends before the enclave there.
+- **That a request to `backend.trymorse.ai` is private unless sealed.** TLS ends before the enclave there.
 - **That the relay's reply headers or clear refusals are the enclave's.** Headers the relay sets beside a seal, such as `X-Funding` and `X-Turn-Remaining`, and its clear-text refusals (bad key, no balance, or rate limit) aren't authenticated.
 - **That metadata is private.** The relay sees who calls, when, and how big, and the enclave tells it the route and model so it can bill.
 - **That a document is fresh.** Documents carry no nonce, so a relay can replay one up to 30 minutes old, or from a stopped enclave.
