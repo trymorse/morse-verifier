@@ -1,5 +1,5 @@
 {
-  "about": "What attested() (src/node/attested.ts) does with each request URL: send it plain, seal it, or refuse it, and the path it sends or seals. src/node/attested.test.ts reads this file.",
+  "about": "What attested() (src/node/attested.ts) does with each request URL: send it plain, seal it, or refuse it, and the path it sends or seals. src/node/attested-sim.recorded.test.ts reads this file.",
   "origin": "https://api.trymorse.ai",
   "cases": [
     {
