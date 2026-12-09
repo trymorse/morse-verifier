@@ -4,7 +4,7 @@
 [![CodeQL](https://github.com/trymorse/morse-verifier/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/trymorse/morse-verifier/actions/workflows/github-code-scanning/codeql)
 [![License: MIT](https://img.shields.io/github/license/trymorse/morse-verifier)](LICENSE)
 
-This command checks that the enclaves serving Morse's API run code you can read. It needs no account, only Node 24 or later and `git`.
+This command checks that the enclaves serving Morse's API run code you can read. It needs no account, only Node 24 or later (`git` and Docker are needed only for `--rebuild`).
 
 ```sh
 npx @askmorse/verify                         # inference.trymorse.ai, the API key door
@@ -122,7 +122,7 @@ report.images; // each image's PCRs, its enclaves' keys, and its release on main
 
 ## attested()
 
-`attested()` is a `fetch` for the OpenAI SDK. It seals each content request to enclaves that passed Attestation, Allowed, and Source, and throws rather than send anything the relay could read.
+`attested()` is a `fetch` for the OpenAI and Anthropic SDKs. It seals each content request to enclaves that passed Attestation, Allowed, and Source, and throws rather than send anything the relay could read. Pass optional `{ floor, privacyVeil }` to enforce a minimum privacy tier (`"anon"`, `"private"`, or `"tee"`) and Privacy Veil inside the seal.
 
 ```ts
 import OpenAI from "openai";
@@ -133,12 +133,12 @@ const client = new OpenAI({ baseURL: "https://inference.trymorse.ai/v1", apiKey:
 
 Without `origin` it sends to either of the door's two names, `https://inference.trymorse.ai` or `https://api.morseinference.com`, whichever `baseURL` names. The second serves the text models marked uncensored and a few others. Pass `origin` to reach another host.
 
-- It runs on Node 24 or later with `git`, so not in browsers, edge runtimes, or `node:24-slim`.
-- It works with openai 4 to 7. On openai 4, write `fetch: attested() as never`.
+- It runs on Node 24 or later without `git`, including minimal container images such as `node:24-slim` (not browsers or edge runtimes).
+- It works with openai 4 to 7 and `@anthropic-ai/sdk` (`x-api-key` and `anthropic-*` headers). On openai 4, write `fetch: attested() as never`.
 - It seals the routes in [sealed_routes.ts](src/sealed_routes.ts), with their method, path, query, body, and content headers. Any other request header throws, by name. The relay sees your API key, size, timing, and Node's default headers, and the enclave tells it the route and model so it can bill.
-- It sends `/v1/models`, `/v1/attestation`, `/v1/receipts/{id}`, and `/v1/videos/{id}` unsealed, since they carry no content.
+- It sends `GET /v1/key`, `/v1/models`, `/v1/models/{id...}`, `/v1/catalog`, `/v1/speeds`, `/v1/speeds/{id...}`, `/v1/attestation`, `/v1/receipts/{id}`, `/v1/videos/{id}`, and `/v1/version` unsealed, since they carry no content.
 - It refuses every other route, every other origin, and every redirect, and sends nothing.
-- A `dispatcher` from the SDK's `fetchOptions` carries the request. The checks' fetches use Node's global dispatcher, and `git` its own proxy settings.
+- A `dispatcher` from the SDK's `fetchOptions` carries the request. The checks' fetches use Node's global dispatcher.
 - It accepts a key only when every listed document naming it passed. It refreshes keys when the oldest document is 30 minutes old, so a revocation takes effect within 30 minutes. One failing enclave doesn't block the others. It has no `--release` or `--rebuild`.
 - It retries once on a 421 `sealed_key_unknown`, and once on `sealed_stale`, which means your clock is more than 2 minutes off.
 - It throws a `VerifyError` with `step`, `reason`, and `retryable`, whose message ends `Nothing was sent.`, or after a retry `Nothing was sent but the first try, which was sealed to keys that had passed.` The OpenAI SDK wraps it in an `APIConnectionError`.

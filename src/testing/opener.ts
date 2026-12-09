@@ -4,6 +4,7 @@ import {
 	CEK_INFO,
 	frameKeys,
 	frameNonce,
+	type HeadJson,
 	hpkeKeys,
 	hpkeKeysXWing,
 	keyIdOf,
@@ -23,6 +24,8 @@ export interface Opened {
 		readonly headers: Record<string, string>;
 		readonly ts: number;
 		readonly body_len: number;
+		readonly privacy_veil?: HeadJson;
+		readonly privacy_veil_partition?: string;
 	};
 	readonly body: Bytes;
 	readonly cek: Bytes;

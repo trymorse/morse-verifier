@@ -25,7 +25,7 @@ import {
 	tempDir,
 	Unfinished,
 } from "./io.ts";
-import { rebuild } from "./rebuild.ts";
+import { cloneForRebuild, rebuild } from "./rebuild.ts";
 import {
 	fetchSignedList,
 	type SignedList,
@@ -293,9 +293,8 @@ export async function verify(options: VerifyOptions = {}): Promise<Report> {
 	});
 
 	let dir: string | undefined;
+	let cloned = false;
 	try {
-		dir = await tempDir("trymorse-verify-");
-		const clone = join(dir, "enclave.git");
 		// 1. Attestation: AWS Nitro signed a document for each enclave the host lists, under 30 minutes
 		// ago by this machine's clock, naming the PCRs of the image it booted, not all zero (debug
 		// mode), and the prod key it seals to. Only the PCRs' lookup is step 2's: the images Morse's
@@ -399,7 +398,7 @@ export async function verify(options: VerifyOptions = {}): Promise<Report> {
 
 			// 3. Source: a commit on main of the public repository names these PCRs as the release it
 			// is. That Morse's CI wrote them is all this proves without --rebuild.
-			releases ??= await readReleases(run, clone);
+			releases ??= await readReleases(fetchFn);
 			const known = releases;
 			const named = known.filter((r) => samePcrs(r.pcrs, image.pcrs));
 			const [release, ...also] = named;
@@ -448,12 +447,20 @@ export async function verify(options: VerifyOptions = {}): Promise<Report> {
 				]);
 				continue;
 			}
+			dir ??= await tempDir("trymorse-verify-");
+			const clone = join(dir, "enclave.git");
+			const ensureClone = async () => {
+				if (cloned) return;
+				await cloneForRebuild(run, clone);
+				cloned = true;
+			};
 			const rebuilt = await rebuild(
 				run,
 				clone,
 				image.release.commit,
 				await mkdtemp(join(dir, `${i + 1}-`)),
 				(lines) => emit("Rebuild", "info", lines),
+				ensureClone,
 			).catch((e) => {
 				if (e instanceof Unfinished && e.lines.length)
 					emit("Rebuild", "unfinished", [...e.lines]);

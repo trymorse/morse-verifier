@@ -57,7 +57,7 @@ export interface SealKey {
 }
 
 /** A JSON value as the head carries it. */
-type HeadJson =
+export type HeadJson =
 	| boolean
 	| number
 	| string

@@ -26,10 +26,16 @@ it("seals POST /v1/messages, /v1/messages/count_tokens and /v1/responses alone",
 });
 
 it.each([
+	["GET", "/v1/key"],
 	["GET", "/v1/models"],
+	["GET", "/v1/models/openai/gpt-4o"],
+	["GET", "/v1/catalog"],
+	["GET", "/v1/speeds"],
+	["GET", "/v1/speeds/openai/gpt-4o"],
 	["GET", "/v1/attestation?model=m"],
 	["GET", "/v1/receipts/rcpt-1"],
 	["GET", "/v1/videos/job_1"],
+	["GET", "/v1/version"],
 ])("leaves %s %s, which carries no content, to the relay", (method, path) => {
 	expect([plainRoute(method, path), sealsRoute(method, path)]).toEqual([
 		true,
@@ -52,8 +58,11 @@ it.each([
 
 it.each([
 	["authorization", true],
+	["x-api-key", true],
 	["x-stainless-retry-count", true],
 	["openai-organization", true],
+	["anthropic-version", true],
+	["anthropic-beta", true],
 	["x-stainless", false],
 	["accept-encoding", false],
 	["x-debug", false],

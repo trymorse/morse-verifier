@@ -93,9 +93,9 @@ Failed at Attestation. Don't send anything to these enclaves.
 	});
 
 	it("says what it could not finish and what it checked before, and exits 2", async () => {
-		const { code, out } = await run([], { git: "missing" });
+		const { code, out } = await run(["--rebuild"], { git: "missing" });
 		expect(out).toContain(
-			"\nCould not finish: the Source check runs git, which isn't on this machine's PATH.\nInstall git (https://git-scm.com) and run again. Nothing was checked past\nAllowed.\n",
+			"\nCould not finish: the Rebuild check runs git, which isn't on this machine's\nPATH. Install git (https://git-scm.com) and run again. Nothing was checked past\nSource.\n",
 		);
 		expect(code).toBe(2);
 	});

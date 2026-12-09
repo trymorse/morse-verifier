@@ -31,10 +31,16 @@ export const SEALED_PATTERNS = [
 
 /** The routes the relay answers alone, which carry no content: there is nothing in them to seal. */
 const PLAIN_PATTERNS = [
+	"GET /v1/key",
 	"GET /v1/models",
+	"GET /v1/models/{id...}",
+	"GET /v1/catalog",
+	"GET /v1/speeds",
+	"GET /v1/speeds/{id...}",
 	"GET /v1/attestation",
 	"GET /v1/receipts/{id}",
 	"GET /v1/videos/{id}",
+	"GET /v1/version",
 ] as const;
 
 const routes = (patterns: readonly string[]) =>
@@ -104,10 +110,12 @@ export const CONTENT_HEADERS = new Map(
  * header refuses the request. */
 const DROPPED_HEADERS = [
 	"authorization",
+	"x-api-key",
 	"accept",
 	"user-agent",
 	"x-stainless-*",
 	"openai-*",
+	"anthropic-*",
 	"content-length",
 	"host",
 	"connection",

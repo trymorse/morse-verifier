@@ -2,11 +2,13 @@
 // the newest prod list on morse-pins' statements/images branch, morse-enclave's main, and
 // api.trymorse.ai's TLS key, all as they were on 2026-11-11 at 21:04 UTC. Tests change one part at
 // a time.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 import type { Exec, Ran } from "../node/io.ts";
-import { parseLog } from "../node/source.ts";
+import { ENCLAVE_REFS, ENCLAVE_UPLOAD_PACK, parseLog } from "../node/source.ts";
 import type { VerifyOptions } from "../node/verify.ts";
 import type { Pcrs } from "../pins.ts";
 
@@ -20,6 +22,7 @@ export const BUNDLE = read("prod.sigstore.json");
 export const LIST = "prod/288-20261111T143126Z";
 export const STATEMENTS_COMMIT = "8ca79af1e6714d8705b61aec5503f96508f53873";
 export const LOG = read("morse_enclave_main.txt").toString("utf8");
+export const ENCLAVE_PACK = read("morse_enclave_main.pack");
 // List 254, signed before the live image was, which leaves images unrevoked that list 288 revokes.
 export const LIST_254 = {
 	name: "prod/254-20261110T101835Z",
@@ -65,6 +68,92 @@ const pkt = (line: string | null) =>
 	line === null
 		? "0000"
 		: (line.length + 4).toString(16).padStart(4, "0") + line;
+
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+function encodePackHeader(type: number, size: number): Buffer {
+	const bytes: number[] = [];
+	let first = (type << 4) | (size & 0x0f);
+	let rem = size >> 4;
+	if (rem > 0) first |= 0x80;
+	bytes.push(first);
+	while (rem > 0) {
+		let next = rem & 0x7f;
+		rem >>= 7;
+		if (rem > 0) next |= 0x80;
+		bytes.push(next);
+	}
+	return Buffer.from(bytes);
+}
+
+export function buildCommitPack(messages: readonly string[]): {
+	tip: string;
+	pack: Buffer;
+} {
+	const objects: Buffer[] = [];
+	let parent: string | undefined;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message === undefined) continue;
+		const lines = [`tree ${EMPTY_TREE}`];
+		if (parent) lines.push(`parent ${parent}`);
+		lines.push(
+			"author Morse CI <ci@trymorse.ai> 1794431040 +0000",
+			"committer Morse CI <ci@trymorse.ai> 1794431040 +0000",
+			"",
+			message,
+		);
+		const raw = Buffer.from(lines.join("\n"), "utf8");
+		parent = createHash("sha1")
+			.update(`commit ${raw.length}\0`)
+			.update(raw)
+			.digest("hex");
+		objects.push(raw);
+	}
+	const head = Buffer.alloc(12);
+	head.write("PACK", 0, "latin1");
+	head.writeUInt32BE(2, 4);
+	head.writeUInt32BE(objects.length, 8);
+	const body = Buffer.concat([
+		head,
+		...objects.map((raw) =>
+			Buffer.concat([encodePackHeader(1, raw.length), deflateSync(raw)]),
+		),
+	]);
+	const trailer = createHash("sha1").update(body).digest();
+	return { tip: parent ?? "", pack: Buffer.concat([body, trailer]) };
+}
+
+function enclaveSourceFor(log: string | undefined): {
+	tip: string;
+	pack: Uint8Array;
+} {
+	if (log === undefined || log === LOG) {
+		return { tip: LIVE_COMMIT, pack: ENCLAVE_PACK };
+	}
+	if (LOG.endsWith(log)) {
+		const first = log.slice(0, log.indexOf("\n"));
+		if (/^[0-9a-f]{40}$/.test(first)) {
+			return { tip: first, pack: ENCLAVE_PACK };
+		}
+	}
+	const messages = log
+		.split("\0")
+		.filter((entry) => entry.length > 0)
+		.map((entry) => entry.slice(entry.indexOf("\n") + 1));
+	return buildCommitPack(messages);
+}
+
+export const enclaveAdvertisement = (tip = LIVE_COMMIT) =>
+	[
+		pkt("# service=git-upload-pack\n"),
+		pkt(null),
+		pkt(
+			`${tip} HEAD\0multi_ack thin-pack side-band side-band-64k ofs-delta shallow no-progress filter symref=HEAD:refs/heads/main\n`,
+		),
+		pkt(`${tip} refs/heads/main\n`),
+		pkt(null),
+	].join("");
 
 // GitHub's ref advertisement of morse-pins, its branches at the capture's commits.
 export const advertisement = (
@@ -114,6 +203,7 @@ export function fake(world: World = {}) {
 		bundle: BUNDLE,
 	};
 	const raw = `https://raw.githubusercontent.com/trymorse/morse-pins/${STATEMENTS_COMMIT}`;
+	const enclaveSource = enclaveSourceFor(world.log);
 
 	const fetchFn = (async (input: string | URL | Request) => {
 		const url = String(input);
@@ -125,6 +215,15 @@ export function fake(world: World = {}) {
 			return replies[Math.min(attestations++, replies.length - 1)]();
 		}
 		if (url === REFS) return new Response(advertisement(), { status: 200 });
+		if (url === ENCLAVE_REFS)
+			return new Response(enclaveAdvertisement(enclaveSource.tip), {
+				status: 200,
+			});
+		if (url === ENCLAVE_UPLOAD_PACK)
+			return new Response(
+				Buffer.concat([Buffer.from("0008NAK\n"), enclaveSource.pack]),
+				{ status: 200 },
+			);
 		if (url === `${raw}/prod/index.json`)
 			return Response.json(indexOf(list.name));
 		if (url === `${raw}/${list.name}.statement.json`)

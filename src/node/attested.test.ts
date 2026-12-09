@@ -22,8 +22,13 @@ import {
 	UNPUBLISHED,
 	type World,
 } from "../testing/world.ts";
-import { attested, sealedFetch, VerifyError } from "./attested.ts";
-import type { Exec } from "./io.ts";
+import {
+	attested,
+	type SealedFetchOptions,
+	sealedFetch,
+	VerifyError,
+} from "./attested.ts";
+import { ENCLAVE_UPLOAD_PACK } from "./source.ts";
 
 const MINUTE = 60_000;
 /** The headers the OpenAI SDK sends with each request, from openai 7.53's client.mjs. */
@@ -86,17 +91,13 @@ function enclave() {
 }
 type Enclave = ReturnType<typeof enclave>;
 
-/** attested() for a relay whose enclaves are `live`, listing their documents, with GitHub as the
- * captures of 2026-11-06 have it, and git as `exec` wraps the fake of it. `github` hears each URL
- * fetched from GitHub. `sent` is what attested() asked fetch to send to the relay. `origin` is the
- * one attested() is for, which reaches the relay; default the relay's own. */
 async function setup(
 	o: Partial<RelayOptions> & {
 		live?: Enclave[];
 		world?: World;
-		exec?: (faked: Exec) => Exec;
-		github?: (url: string) => void;
+		github?: (url: string) => void | Promise<void>;
 		origin?: string;
+		options?: SealedFetchOptions;
 	} = {},
 ) {
 	const live = o.live ?? [enclave()];
@@ -109,23 +110,26 @@ async function setup(
 	const world = fake(o.world);
 	const sent: { url: string; headers: Headers; dispatcher?: unknown }[] = [];
 	const origin = o.origin ?? relay.origin;
-	const send = sealedFetch(origin, {
-		fetch: async (input, init) => {
-			const url = String(input).replace(origin, relay.origin);
-			if (!url.startsWith(relay.origin)) {
-				o.github?.(url);
-				return world.options.fetch(input, init);
-			}
-			const { dispatcher, ...rest } = (init ?? {}) as RequestInit & {
-				dispatcher?: unknown;
-			};
-			sent.push({ url, headers: new Headers(init?.headers), dispatcher });
-			return fetch(url, rest);
+	const send = sealedFetch(
+		origin,
+		{
+			fetch: async (input, init) => {
+				const url = String(input).replace(origin, relay.origin);
+				if (!url.startsWith(relay.origin)) {
+					await o.github?.(url);
+					return world.options.fetch(input, init);
+				}
+				const { dispatcher, ...rest } = (init ?? {}) as RequestInit & {
+					dispatcher?: unknown;
+				};
+				sent.push({ url, headers: new Headers(init?.headers), dispatcher });
+				return fetch(url, rest);
+			},
+			now: () => clock,
+			root: forge.root,
 		},
-		exec: o.exec?.(world.options.exec) ?? world.options.exec,
-		now: () => clock,
-		root: forge.root,
-	});
+		o.options,
+	);
 	const routes = () => relay.calls.map((c) => `${c.method} ${c.path}`);
 	const sealed = () => relay.calls.filter((c) => c.path === "/v1/sealed");
 	const listings = () =>
@@ -611,53 +615,49 @@ describe("the keys it seals to", () => {
 		expect(s.routes()).toEqual(["GET /v1/attestation"]);
 	});
 
-	it("can't be checked without git, and the error says so", async () => {
+	it("works without git and never invokes exec", async () => {
 		const s = await setup({ world: { git: "missing" } });
-		const e = await failure(s.send(`${s.at}/v1/chat/completions`, chat));
-		expect(e).toMatchObject({ step: "Source", retryable: true });
-		expect(e.message).toBe(
-			"Source could not finish: the Source check runs git, which isn't on this machine's PATH. Install git (https://git-scm.com) and run again. Nothing was sent.",
-		);
-		expect(s.sealed()).toEqual([]);
+		const res = await s.send(`${s.at}/v1/chat/completions`, chat);
+		expect(res.status).toBe(200);
+		expect(s.world.ran).toEqual([]);
+		expect(s.sealed()).toHaveLength(1);
 	});
 
-	it("can't be checked without a temporary directory to clone into, which a later call may have", async () => {
+	it("works without a writable temporary directory", async () => {
 		vi.stubEnv("TMPDIR", "/proc/nope");
 		try {
 			const s = await setup();
-			const e = await failure(s.send(`${s.at}/v1/chat/completions`, chat));
-			expect(e).toMatchObject({ step: "Source", retryable: true });
-			expect(e.message).toBe(
-				"Source could not finish: it can't make a temporary directory in /proc/nope (ENOENT). Set TMPDIR to a directory it can write, and run again. Nothing was sent.",
-			);
-			expect(s.sealed()).toEqual([]);
+			const res = await s.send(`${s.at}/v1/chat/completions`, chat);
+			expect(res.status).toBe(200);
+			expect(s.sealed()).toHaveLength(1);
 		} finally {
 			vi.unstubAllEnvs();
 		}
 	});
 
 	it("are waited for until the caller aborts, while their check runs on for the next call", async () => {
-		const [cloning, cloned] = [deferred(), deferred()];
+		const [fetchingPack, packReady] = [deferred(), deferred()];
 		const s = await setup({
-			exec: (faked) => async (command, args, options) => {
-				if (args[0] === "clone") {
-					cloning.resolve();
-					await cloned.promise;
+			github: async (url) => {
+				if (url === ENCLAVE_UPLOAD_PACK) {
+					fetchingPack.resolve();
+					await packReady.promise;
 				}
-				return faked(command, args, options);
 			},
 		});
 		const caller = new AbortController();
 		const aborted = failure(
 			s.send(`${s.at}/v1/chat/completions`, { ...chat, signal: caller.signal }),
 		);
-		await cloning.promise;
+		await fetchingPack.promise;
 		const next = s.send(`${s.at}/v1/chat/completions`, chat);
 		caller.abort();
 		expect((await aborted).name).toBe("AbortError");
-		cloned.resolve();
+		packReady.resolve();
 		expect((await next).status).toBe(200);
-		expect(s.world.ran.filter((c) => c[1] === "clone")).toHaveLength(1);
+		expect(
+			s.world.fetched.filter((u) => u === ENCLAVE_UPLOAD_PACK),
+		).toHaveLength(1);
 		expect(s.sealed()).toHaveLength(1);
 		const before = s.routes().length;
 		expect(
@@ -697,7 +697,8 @@ describe("the keys it seals to", () => {
 		const s = await setup();
 		const statements = () =>
 			s.world.fetched.filter((u) => u.endsWith(".statement.json")).length;
-		const clones = () => s.world.ran.filter((c) => c[1] === "clone").length;
+		const uploads = () =>
+			s.world.fetched.filter((u) => u === ENCLAVE_UPLOAD_PACK).length;
 		await Promise.all([
 			s.send(`${s.at}/v1/chat/completions`, chat),
 			s.send(`${s.at}/v1/chat/completions`, chat),
@@ -705,7 +706,7 @@ describe("the keys it seals to", () => {
 		expect([
 			s.routes().filter((r) => r === "GET /v1/attestation").length,
 			statements(),
-			clones(),
+			uploads(),
 		]).toEqual([1, 1, 1]);
 		clock += 29 * MINUTE;
 		await s.send(`${s.at}/v1/chat/completions`, chat);
@@ -715,7 +716,7 @@ describe("the keys it seals to", () => {
 		expect([
 			s.routes().filter((r) => r === "GET /v1/attestation").length,
 			statements(),
-			clones(),
+			uploads(),
 		]).toEqual([2, 2, 1]);
 	});
 });

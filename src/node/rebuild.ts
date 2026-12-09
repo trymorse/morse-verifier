@@ -8,7 +8,51 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Pcrs } from "../pins.ts";
-import { type Exec, gitEnv, isMissing, noGit, Unfinished } from "./io.ts";
+import {
+	type Exec,
+	gitEnv,
+	isMissing,
+	noGit,
+	timedOut,
+	Unfinished,
+} from "./io.ts";
+import { REPO } from "./source.ts";
+
+const GIT_TIMEOUT_MS = 60_000;
+
+export async function cloneForRebuild(
+	exec: Exec,
+	clone: string,
+): Promise<void> {
+	const ran = await exec(
+		"git",
+		[
+			"clone",
+			"--quiet",
+			"--bare",
+			"--filter=tree:0",
+			"--single-branch",
+			"--branch",
+			"main",
+			`https://${REPO}`,
+			clone,
+		],
+		{ env: gitEnv(), timeoutMs: GIT_TIMEOUT_MS },
+	).catch((e) => {
+		if (isMissing(e)) throw new Unfinished(noGit("Rebuild"));
+		if (timedOut(e)) {
+			throw new Unfinished(
+				`git clone of https://${REPO} didn't finish in ${GIT_TIMEOUT_MS / 1000} s. Check that this machine reaches github.com, and run again`,
+			);
+		}
+		throw e;
+	});
+	if (ran.code !== 0) {
+		throw new Unfinished(
+			`git clone of https://${REPO} failed: ${ran.tail.split("\n").at(-1)}`,
+		);
+	}
+}
 
 const HINT = [
 	"A commit's build.sh builds the EIF on arm64 Linux, and newer ones on x86_64 Linux too.",
@@ -30,6 +74,7 @@ export async function rebuild(
 	commit: string,
 	dir: string,
 	notice: (lines: string[]) => void,
+	ensureClone: () => Promise<void> = () => Promise.resolve(),
 ): Promise<Pcrs> {
 	const docker = await exec("docker", [
 		"version",
@@ -50,6 +95,7 @@ export async function rebuild(
 	const tar = join(dir, "src.tar");
 	const src = join(dir, "src");
 	const out = join(dir, "out");
+	await ensureClone();
 	const archived = await exec(
 		"git",
 		["-C", clone, "archive", "--format=tar", "-o", tar, commit],

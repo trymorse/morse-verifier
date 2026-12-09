@@ -1,16 +1,13 @@
-// attested(): a fetch for the OpenAI SDK that seals each request carrying content to the keys of
-// enclaves that passed the checks `npx @askmorse/verify` prints as Attestation, Allowed, and Source,
-// and throws rather than send anything the relay could read:
-//   new OpenAI({ baseURL: "https://inference.trymorse.ai/v1", apiKey, fetch: attested() })
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
-import { type Bytes, hex } from "../bytes.ts";
+import { randomBytes } from "node:crypto";
+import { type Bytes, dec, enc, hex } from "../bytes.ts";
 import { type AttestedDocument, MAX_AGE_MS } from "../nitro.ts";
 import { NITRO_ROOT } from "../nitro_root.ts";
 import type { Pcrs } from "../pins.ts";
 import { HEADER_MORSE_RECEIPT_ID, isMorseReceiptId } from "../receipt.ts";
 import {
+	type HeadJson,
 	HeadTooLarge,
+	type InnerHead,
 	MAX_KEYS,
 	openReply,
 	SEALED_CONTENT_TYPE,
@@ -29,7 +26,7 @@ import {
 	withRelayHeaders,
 } from "../sealed_routes.ts";
 import type { Cert } from "../x509.ts";
-import { type Exec, exec, get, json, tempDir, Unfinished } from "./io.ts";
+import { get, json, Unfinished } from "./io.ts";
 import {
 	fetchSignedList,
 	type SignedList,
@@ -43,6 +40,35 @@ type Fetch = (
 	init?: RequestInit,
 ) => Promise<Response>;
 
+export type PrivacyFloor = "anon" | "private" | "tee";
+export type PrivacyVeilOption = boolean | Readonly<Record<string, HeadJson>>;
+
+const FLOOR_TIERS: readonly PrivacyFloor[] = ["anon", "private", "tee"];
+const REQUEST_TIERS = ["anon", "private", "tee", "e2ee"] as const;
+const FLOOR_ROUTES = [
+	"/v1/chat/completions",
+	"/v1/chat/compact",
+	"/v1/messages",
+	"/v1/responses",
+	"/v1/messages/count_tokens",
+] as const;
+const TOKEN_COUNT_ROUTE = "/v1/messages/count_tokens";
+const HEADER_PRIVACY_VEIL = "x-privacy-veil";
+const E2EE_HEADERS = [
+	"x-e2ee-version",
+	"x-e2ee-nonce",
+	"x-e2ee-timestamp",
+	"x-e2ee-request-key",
+	"x-client-pub-key",
+	"x-model-pub-key",
+	"x-signing-algo",
+	"x-encryption-version",
+	"x-encrypt-all-fields",
+	"ehbp-encapsulated-key",
+	"x-tinfoil-model",
+	"x-tinfoil-max-output-tokens",
+] as const;
+
 export interface AttestedReceiptInfo {
 	readonly receiptId: string;
 	readonly requestSha256: string;
@@ -53,8 +79,18 @@ export interface AttestedReceiptInfo {
 }
 
 export interface AttestedOptions {
-	readonly origin?: string;
-	readonly onReceipt?: (info: AttestedReceiptInfo) => void | Promise<void>;
+	readonly origin?: string | undefined;
+	readonly onReceipt?:
+		| ((info: AttestedReceiptInfo) => void | Promise<void>)
+		| undefined;
+	readonly floor?: PrivacyFloor | undefined;
+	readonly privacyVeil?: PrivacyVeilOption | undefined;
+}
+
+export interface SealedFetchOptions {
+	readonly floor?: PrivacyFloor | undefined;
+	readonly privacyVeil?: PrivacyVeilOption | undefined;
+	readonly onReceipt?: AttestedOptions["onReceipt"];
 }
 
 type Check = "Attestation" | "Allowed" | "Source";
@@ -73,8 +109,6 @@ export class VerifyError extends Error {
 	readonly step: Check;
 	/** Why, without the check's name or what was sent. */
 	readonly reason: string;
-	/** True when the check could not finish (the network, a rate limit, git), so a later call may
-	 * pass. False when it refused what it was shown. */
 	readonly retryable: boolean;
 	constructor(
 		step: Check,
@@ -94,7 +128,6 @@ export class VerifyError extends Error {
 /** What attested() reaches the world with. Tests pass their own. */
 export interface Reach {
 	readonly fetch: Fetch;
-	readonly exec: Exec;
 	readonly now: () => number;
 	readonly root: Cert;
 }
@@ -133,24 +166,16 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 
 /** Step 3 by an image's PCRs: the newest release on main that names them. A release found is kept;
  * PCRs none names read main again, at most once a minute. */
-function sources(run: Exec, now: () => number) {
+function sources(fetchFn: typeof fetch, now: () => number) {
 	const found = new Map<string, Release>();
 	let releases: Promise<readonly Release[]> | undefined;
 	let readAt = 0;
-	const readMain = async () => {
-		const dir = await tempDir("trymorse-attested-");
-		try {
-			return await readReleases(run, join(dir, "enclave.git"));
-		} finally {
-			await rm(dir, { recursive: true, force: true }).catch(() => {});
-		}
-	};
 	return async (pcrs: Pcrs): Promise<Release | undefined> => {
 		const id = `${pcrs.pcr0}${pcrs.pcr1}${pcrs.pcr2}`;
 		if (found.has(id)) return found.get(id);
 		if (!releases || now() - readAt >= 60_000) {
 			readAt = now();
-			releases = readMain().catch((e: unknown) => {
+			releases = readReleases(fetchFn).catch((e: unknown) => {
 				releases = undefined;
 				throw e;
 			});
@@ -161,13 +186,150 @@ function sources(run: Exec, now: () => number) {
 	};
 }
 
-/** attested() for `origin`, reaching the world through `reach`. */
-export function sealedFetch(origin: string, reach: Reach): Fetch {
+function isPlainObject(value: unknown): value is Record<string, HeadJson> {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		return false;
+	}
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function isHeadJson(value: unknown): value is HeadJson {
+	if (
+		value === null ||
+		typeof value === "boolean" ||
+		typeof value === "string"
+	) {
+		return true;
+	}
+	if (typeof value === "number") return Number.isFinite(value);
+	if (Array.isArray(value)) return value.every(isHeadJson);
+	if (isPlainObject(value)) {
+		return Object.values(value).every(isHeadJson);
+	}
+	return false;
+}
+
+function normalizePrivacyVeil(value: unknown): PrivacyVeilOption | undefined {
+	if (value === undefined || typeof value === "boolean") return value;
+	if (!isPlainObject(value) || !isHeadJson(value)) {
+		throw new TypeError(
+			"attested() privacyVeil must be a boolean or a plain JSON object",
+		);
+	}
+	return JSON.parse(JSON.stringify(value)) as Readonly<
+		Record<string, HeadJson>
+	>;
+}
+
+function veilOn(ask: HeadJson | undefined): boolean {
+	return ask === true || isPlainObject(ask);
+}
+
+function veilApplied(header: string | null): boolean {
+	return header === "applied" || (header?.startsWith("applied;") ?? false);
+}
+
+function outerAuthorization(headers: Headers): string | undefined {
+	const auth = headers.get("authorization");
+	if (auth) return auth;
+	const apiKey = headers.get("x-api-key")?.trim();
+	return apiKey ? `Bearer ${apiKey}` : undefined;
+}
+
+function applyFloor(body: Bytes, floor: PrivacyFloor): Bytes {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(dec.decode(body));
+	} catch (e) {
+		throw new Error(
+			`attested() floor requires a JSON object body: ${(e as Error).message}. Nothing was sent.`,
+		);
+	}
+	if (!isPlainObject(parsed)) {
+		throw new Error(
+			"attested() floor requires a JSON object body. Nothing was sent.",
+		);
+	}
+	const rawProvider = parsed.provider;
+	let provider: Record<string, HeadJson>;
+	if (rawProvider === undefined || rawProvider === null) {
+		provider = {};
+	} else if (isPlainObject(rawProvider)) {
+		provider = { ...rawProvider };
+	} else {
+		throw new Error(
+			"attested() floor requires provider to be a JSON object. Nothing was sent.",
+		);
+	}
+	const asked = provider.min_privacy;
+	const askedIdx =
+		typeof asked === "string"
+			? REQUEST_TIERS.indexOf(asked as (typeof REQUEST_TIERS)[number])
+			: -1;
+	const floorIdx = REQUEST_TIERS.indexOf(floor);
+	if (askedIdx >= floorIdx) return body;
+	provider.min_privacy = floor;
+	return enc.encode(JSON.stringify({ ...parsed, provider }));
+}
+
+function extractPrivacyVeil(
+	body: Bytes,
+	force: PrivacyVeilOption | undefined,
+): { ask: HeadJson | undefined; body: Bytes } {
+	let ask: HeadJson | undefined;
+	let nextBody = body;
+	try {
+		const parsed: unknown = JSON.parse(dec.decode(body));
+		if (isPlainObject(parsed) && "privacy_veil" in parsed) {
+			ask = parsed.privacy_veil;
+			const rest = { ...parsed };
+			delete rest.privacy_veil;
+			nextBody = enc.encode(JSON.stringify(rest));
+		}
+	} catch {
+		// why: non-JSON bodies pass through for the worker to refuse, matching morse-seal.
+	}
+	const forced = force === true || isPlainObject(force);
+	if (ask === false) {
+		if (forced) {
+			throw new Error(
+				"attested() with privacyVeil refuses a request that sets privacy_veil: false. Nothing was sent.",
+			);
+		}
+		return { ask: false, body: nextBody };
+	}
+	if (ask === undefined || ask === null) {
+		return { ask: forced ? force : undefined, body: nextBody };
+	}
+	return { ask, body: nextBody };
+}
+
+type ReceiptedFetch = (
+	input: string | URL | Request,
+	init?: RequestInit,
+	onReceipt?: AttestedOptions["onReceipt"],
+) => Promise<Response>;
+
+function createSealedFetch(
+	origin: string,
+	reach: Reach,
+	options: Omit<SealedFetchOptions, "onReceipt"> = {},
+): ReceiptedFetch {
+	const { floor } = options;
+	if (floor !== undefined && !FLOOR_TIERS.includes(floor)) {
+		throw new TypeError(
+			`attested() floor ${String(floor)} is not one of ${FLOOR_TIERS.join(", ")}`,
+		);
+	}
+	const privacyVeil = normalizePrivacyVeil(options.privacyVeil);
+	const forceVeil = privacyVeil === true || isPlainObject(privacyVeil);
+	const partition = randomBytes(16).toString("base64url");
 	const { now } = reach;
-	const sourceOf = sources(reach.exec, now);
 	// Each fetch the checks make gets 30 s. A sealed reply streams for as long as it takes.
 	const quick: typeof fetch = (input, init) =>
 		reach.fetch(input, { ...init, signal: AbortSignal.timeout(30_000) });
+	const sourceOf = sources(quick, now);
 	const verified = new WeakSet<SealKey>();
 
 	/** Checks 1 to 3 for each document, and the keys of those that passed, newest first. A key any
@@ -276,7 +438,7 @@ export function sealedFetch(origin: string, reach: Reach): Fetch {
 	/** Only an enclave's offset, from a sealed sealed_stale, moves the clock `ts` is set by. */
 	let offsetMs = 0;
 
-	return async (input, init) => {
+	return async (input, init, onReceipt) => {
 		const request = new Request(input, {
 			...init,
 			duplex: "half",
@@ -302,7 +464,7 @@ export function sealedFetch(origin: string, reach: Reach): Fetch {
 
 		if (plainRoute(request.method, url.pathname)) {
 			const headers = new Headers();
-			for (const name of ["authorization", "accept"]) {
+			for (const name of ["authorization", "x-api-key", "accept"]) {
 				const value = request.headers.get(name);
 				if (value !== null) headers.set(name, value);
 			}
@@ -320,10 +482,23 @@ export function sealedFetch(origin: string, reach: Reach): Fetch {
 			throw new Error(
 				`attested() won't send ${route}: the enclave can't seal it, so it would go out readable. Nothing was sent.`,
 			);
-		const authorization = request.headers.get("authorization");
+		const isChat =
+			request.method === "POST" &&
+			(FLOOR_ROUTES as readonly string[]).includes(url.pathname);
+		if (floor !== undefined && !isChat) {
+			throw new Error(
+				`attested() won't send ${route} with floor ${floor}: floor applies only to POST ${FLOOR_ROUTES.join(", ")}. Nothing was sent.`,
+			);
+		}
+		if (forceVeil && !isChat) {
+			throw new Error(
+				`attested() won't send ${route} with privacyVeil: Privacy Veil applies only to POST ${FLOOR_ROUTES.join(", ")}. Nothing was sent.`,
+			);
+		}
+		const authorization = outerAuthorization(request.headers);
 		if (!authorization)
 			throw new Error(
-				`attested() won't send ${route} without an Authorization header, which the relay refuses. Nothing was sent.`,
+				`attested() won't send ${route} without an Authorization or x-api-key header, which the relay refuses. Nothing was sent.`,
 			);
 		const headers: Record<string, string> = {};
 		for (const [name, value] of request.headers) {
@@ -334,11 +509,26 @@ export function sealedFetch(origin: string, reach: Reach): Fetch {
 					`attested() won't send the header ${name}: the enclave drops it from a seal, and beside one the relay would read it. Nothing was sent.`,
 				);
 		}
-		const body = new Uint8Array(await request.arrayBuffer()) as Bytes;
+		const e2ee = E2EE_HEADERS.some(
+			(name) => (request.headers.get(name) ?? "") !== "",
+		);
+		if (forceVeil && e2ee) {
+			throw new Error(
+				"attested() with privacyVeil refuses an E2EE request: the Privacy Veil reads only chats the enclave can read. Nothing was sent.",
+			);
+		}
+		let body = new Uint8Array(await request.arrayBuffer()) as Bytes;
+		if (floor !== undefined && !e2ee) {
+			body = applyFloor(body, floor);
+		}
+		let veilAsk: HeadJson | undefined;
+		if (isChat && !e2ee) {
+			const extracted = extractPrivacyVeil(body, privacyVeil);
+			veilAsk = extracted.ask;
+			body = extracted.body;
+		}
 		const path = url.pathname + url.search;
 
-		// The keys may take a git clone to check, which the caller's abort, or the SDK's timeout, stops
-		// waiting for.
 		const { signal } = request;
 		signal.throwIfAborted();
 		let tried = false;
@@ -369,17 +559,23 @@ export function sealedFetch(origin: string, reach: Reach): Fetch {
 					"attested() was about to seal to a key it hadn't verified. Nothing was sent.",
 				);
 			const ts = Math.floor((now() + offsetMs) / 1000);
-			const { sealed, cek } = await sealRequest(
-				keys.keys,
-				{ method: request.method, path, headers, ts },
-				body,
-			).catch((e: unknown) => {
-				throw e instanceof HeadTooLarge
-					? new Error(
-							`attested() won't send ${route}: ${e.message}, so the enclave would refuse it as request_too_large. The head holds its method, path, query, and content headers. Nothing was sent.`,
-						)
-					: e;
-			});
+			const head: InnerHead = {
+				method: request.method,
+				path,
+				headers,
+				ts,
+				...(veilAsk !== undefined ? { privacy_veil: veilAsk } : {}),
+				...(veilOn(veilAsk) ? { privacy_veil_partition: partition } : {}),
+			};
+			const { sealed, cek } = await sealRequest(keys.keys, head, body).catch(
+				(e: unknown) => {
+					throw e instanceof HeadTooLarge
+						? new Error(
+								`attested() won't send ${route}: ${e.message}, so the enclave would refuse it as request_too_large. The head holds its method, path, query, and content headers. Nothing was sent.`,
+							)
+						: e;
+				},
+			);
 			const res = answered(
 				await reach.fetch(`${origin}/v1/sealed`, {
 					method: "POST",
@@ -410,7 +606,25 @@ export function sealedFetch(origin: string, reach: Reach): Fetch {
 						continue;
 					}
 				}
-				return reply;
+				// why: count_tokens runs inside the enclave without calling an upstream vendor, so its reply carries no X-Privacy-Veil header.
+				if (
+					veilOn(veilAsk) &&
+					url.pathname !== TOKEN_COUNT_ROUTE &&
+					reply.status < 300 &&
+					!veilApplied(reply.headers.get(HEADER_PRIVACY_VEIL))
+				) {
+					await reply.body?.cancel();
+					throw new Error(
+						`the enclave answered ${route} without X-Privacy-Veil: applied, so attested() withholds its reply`,
+					);
+				}
+				return onReceipt
+					? withReceiptHook(
+							reply,
+							{ body, url: request.url, method: request.method },
+							onReceipt,
+						)
+					: reply;
 			}
 			if (res.status < 400)
 				throw new Error(
@@ -433,6 +647,19 @@ export function sealedFetch(origin: string, reach: Reach): Fetch {
 			return res;
 		}
 	};
+}
+
+/** attested() for `origin`, reaching the world through `reach`. */
+export function sealedFetch(
+	origin: string,
+	reach: Reach,
+	options: SealedFetchOptions = {},
+): Fetch {
+	const send = createSealedFetch(origin, reach, options);
+	const { onReceipt } = options;
+	return onReceipt
+		? (input, init) => send(input, init, onReceipt)
+		: (input, init) => send(input, init);
 }
 
 /** The enclave's reply inside `res`, as a Response: its own status and headers, then the relay's
@@ -508,23 +735,31 @@ const MORSE_ORIGINS = [
 	"https://inference.trymorse.ai",
 	"https://api.morseinference.com",
 ] as const;
-const perProcess = new Map<string, Fetch>();
+const perProcess = new Map<string, ReceiptedFetch>();
 
-function forOrigin(origin: string): Fetch {
+function forOrigin(
+	origin: string,
+	options: Omit<SealedFetchOptions, "onReceipt"> = {},
+): ReceiptedFetch {
 	const at = new URL(origin);
 	if (at.protocol !== "https:")
 		throw new TypeError(
 			`attested() sends only over HTTPS, so not to ${origin}: your API key would cross the network readable`,
 		);
-	const known = perProcess.get(at.origin);
+	const privacyVeil = normalizePrivacyVeil(options.privacyVeil);
+	const cacheKey = `${at.origin}\0${options.floor ?? ""}\0${JSON.stringify(privacyVeil ?? null)}`;
+	const known = perProcess.get(cacheKey);
 	if (known) return known;
-	const send = sealedFetch(at.origin, {
-		fetch,
-		exec,
-		now: Date.now,
-		root: NITRO_ROOT,
-	});
-	perProcess.set(at.origin, send);
+	const send = createSealedFetch(
+		at.origin,
+		{
+			fetch,
+			now: Date.now,
+			root: NITRO_ROOT,
+		},
+		{ floor: options.floor, privacyVeil },
+	);
+	perProcess.set(cacheKey, send);
 	return send;
 }
 
@@ -547,22 +782,37 @@ export function wrapWithReceiptHook(
 	};
 }
 
-function eitherMorseOrigin(onReceipt?: AttestedOptions["onReceipt"]): Fetch {
+function eitherMorseOrigin(
+	options: Omit<SealedFetchOptions, "onReceipt">,
+	onReceipt?: AttestedOptions["onReceipt"],
+): Fetch {
 	return async (input, init) => {
 		const origin = new URL(input instanceof Request ? input.url : input).origin;
 		if (!(MORSE_ORIGINS as readonly string[]).includes(origin))
 			throw new Error(
 				`attested() sends only to ${MORSE_ORIGINS.join(" or ")}, and this request is to ${origin}, where your API key would go. Nothing was sent.`,
 			);
-		return wrapWithReceiptHook(forOrigin(origin), onReceipt)(input, init);
+		return forOrigin(origin, options)(input, init, onReceipt);
 	};
 }
 
-/** A fetch that seals every request carrying content to Morse's verified enclave keys, passes the
- * relay's four plain GETs through, and throws for anything else. It needs git on PATH, to check
- * each image's source. Every call for an origin shares one fetch, with its keys and lookups. */
-export function attested({ origin, onReceipt }: AttestedOptions = {}): Fetch {
-	return origin === undefined
-		? eitherMorseOrigin(onReceipt)
-		: wrapWithReceiptHook(forOrigin(origin), onReceipt);
+export function attested({
+	origin,
+	onReceipt,
+	floor,
+	privacyVeil,
+}: AttestedOptions = {}): Fetch {
+	if (floor !== undefined && !FLOOR_TIERS.includes(floor)) {
+		throw new TypeError(
+			`attested() floor ${String(floor)} is not one of ${FLOOR_TIERS.join(", ")}`,
+		);
+	}
+	const normalizedVeil = normalizePrivacyVeil(privacyVeil);
+	const options: Omit<SealedFetchOptions, "onReceipt"> = {
+		floor,
+		privacyVeil: normalizedVeil,
+	};
+	if (origin === undefined) return eitherMorseOrigin(options, onReceipt);
+	const send = forOrigin(origin, options);
+	return onReceipt ? (input, init) => send(input, init, onReceipt) : send;
 }

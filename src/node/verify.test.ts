@@ -23,7 +23,12 @@ import {
 	UNPUBLISHED,
 	type World,
 } from "../testing/world.ts";
-import { parseLog, type Release } from "./source.ts";
+import {
+	ENCLAVE_REFS,
+	ENCLAVE_UPLOAD_PACK,
+	parseLog,
+	type Release,
+} from "./source.ts";
 import { type Report, verify } from "./verify.ts";
 
 const MINUTE = 60_000;
@@ -63,14 +68,14 @@ describe("verify(), on the captures from 2026-11-11", () => {
 		});
 	});
 
-	it("could not finish when it can't make its temporary directory", async () => {
+	it("could not finish --rebuild when it can't make its temporary directory", async () => {
 		vi.stubEnv("TMPDIR", "/proc/nope");
 		try {
-			const r = await check();
+			const r = await check({}, { rebuild: true });
 			expect(r.exitCode).toBe(2);
 			expect(r.verdict).toEqual([
 				expect.stringMatching(
-					/^Could not finish: it can't make a temporary directory in \/proc\/nope \(ENOENT\)\. Set TMPDIR to a directory it can write, and run again\. Nothing was checked\.$/,
+					/^Could not finish: it can't make a temporary directory in \/proc\/nope \(ENOENT\)\. Set TMPDIR to a directory it can write, and run again\. Nothing was checked past Source\.$/,
 				),
 			]);
 		} finally {
@@ -78,7 +83,7 @@ describe("verify(), on the captures from 2026-11-11", () => {
 		}
 	});
 
-	it("reaches only the host, morse-pins' statements branch, and git", async () => {
+	it("reaches only the host, morse-pins' statements branch, and morse-enclave smart HTTP without git", async () => {
 		const world = fake();
 		await verify(world.options);
 		const raw = `https://raw.githubusercontent.com/trymorse/morse-pins/${STATEMENTS_COMMIT}`;
@@ -88,11 +93,10 @@ describe("verify(), on the captures from 2026-11-11", () => {
 			`${raw}/prod/index.json`,
 			`${raw}/${LIST}.statement.json`,
 			`${raw}/${LIST}.sigstore.json`,
+			ENCLAVE_REFS,
+			ENCLAVE_UPLOAD_PACK,
 		]);
-		expect(world.ran.map((c) => c.slice(0, 3))).toEqual([
-			["git", "clone", "--quiet"],
-			["git", "-C", expect.stringMatching(/enclave\.git$/)],
-		]);
+		expect(world.ran).toEqual([]);
 	});
 
 	it("checks the API key door unless it's named another host", async () => {
@@ -532,7 +536,7 @@ describe("Source", () => {
 		]);
 	});
 
-	it("runs git on its own clone, whatever repository a git hook's environment names", async () => {
+	it("runs git on its own clone for --rebuild, whatever repository a git hook's environment names", async () => {
 		vi.stubEnv("GIT_DIR", "/elsewhere/.git");
 		vi.stubEnv("GIT_WORK_TREE", "/elsewhere");
 		vi.stubEnv("GIT_INDEX_FILE", "/elsewhere/.git/index");
@@ -543,41 +547,27 @@ describe("Source", () => {
 			const git = world.ran.flatMap(([c], i) =>
 				c === "git" ? [world.envs[i]] : [],
 			);
-			expect(git).toHaveLength(3);
+			expect(git).toHaveLength(2);
 			for (const env of git) {
 				expect(env?.GIT_TERMINAL_PROMPT).toBe("0");
 				expect(env).not.toHaveProperty("GIT_DIR");
 				expect(env).not.toHaveProperty("GIT_WORK_TREE");
 				expect(env).not.toHaveProperty("GIT_INDEX_FILE");
 			}
-			expect(world.ran.find((c) => c.includes("log"))?.at(-1)).toBe(
-				"refs/heads/main",
-			);
 		} finally {
 			vi.unstubAllEnvs();
 		}
 	});
 
-	it("could not finish without git, naming the step that runs it", async () => {
-		const r = await check({ git: "missing" });
-		expect(r.exitCode).toBe(2);
-		expect(r.verdict[0]).toMatch(
-			/^Could not finish: the Source check runs git, .* Nothing was checked past Allowed\.$/,
-		);
+	it("passes Source without git, and requires git only for --rebuild", async () => {
+		const noGit = fake({ git: "missing" });
+		const r = await verify(noGit.options);
+		expect(r.exitCode).toBe(0);
+		expect(noGit.ran).toEqual([]);
 
-		const world = fake();
-		const gone = await verify({
-			...world.options,
-			rebuild: true,
-			exec: (command, args, options) =>
-				command === "git" && args.includes("archive")
-					? Promise.reject(
-							Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" }),
-						)
-					: world.options.exec(command, args, options),
-		});
-		expect(gone.exitCode).toBe(2);
-		expect(gone.verdict[0]).toMatch(
+		const rebuildNoGit = await check({ git: "missing" }, { rebuild: true });
+		expect(rebuildNoGit.exitCode).toBe(2);
+		expect(rebuildNoGit.verdict[0]).toMatch(
 			/^Could not finish: the Rebuild check runs git, .* Nothing was checked past Source\.$/,
 		);
 	});
@@ -641,14 +631,13 @@ describe("--rebuild", () => {
 			"Passed. The enclaves api.trymorse.ai lists run v2026.11.15 of github.com/trymorse/morse-enclave, which rebuilds here to the same PCRs.",
 		);
 		expect(world.ran.map((c) => c[0])).toEqual([
-			"git",
-			"git",
 			"docker",
+			"git",
 			"git",
 			"tar",
 			"bash",
 		]);
-		expect(world.ran[3]).toEqual([
+		expect(world.ran[2]).toEqual([
 			"git",
 			"-C",
 			expect.stringMatching(/enclave\.git$/),

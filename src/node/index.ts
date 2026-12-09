@@ -24,6 +24,8 @@ export {
 	type AttestedOptions,
 	type AttestedReceiptInfo,
 	attested,
+	type PrivacyFloor,
+	type PrivacyVeilOption,
 	VerifyError,
 } from "./attested.ts";
 export type { ListedImage, SignedList } from "./signed_list.ts";
