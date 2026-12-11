@@ -32,6 +32,9 @@ export const SEALED_PATTERNS = [
 /** The routes the relay answers alone, which carry no content: there is nothing in them to seal. */
 const PLAIN_PATTERNS = [
 	"GET /v1/key",
+	"GET /v1/key/usage",
+	"GET /v1/key/usage/days",
+	"GET /v1/generations/{id}",
 	"GET /v1/models",
 	"GET /v1/models/{id...}",
 	"GET /v1/catalog",
