@@ -49,6 +49,19 @@ export class UnattestedError extends Error {
 	}
 }
 
+// why: the refusal stands, as nothing signs the relay's clock; only the check tells a device clock
+// that runs ahead from a stale proxy, which people and alerts read apart (#1263).
+export class ClockAheadError extends UnattestedError {
+	override readonly check = "doc_clock_behind";
+	constructor(
+		stale: UnattestedError,
+		readonly aheadMs: number,
+	) {
+		super(stale.refusals);
+		this.message = `this device's clock runs ${Math.round(aheadMs / 60_000)} minutes ahead of the proxy's: ${stale.message}`;
+	}
+}
+
 const STAND_IN = "proxy_attestation_stand_in";
 
 const standIn = z.object({

@@ -1,6 +1,7 @@
 export type ProxyCheck =
 	| "doc_chain"
 	| "doc_clock_ahead"
+	| "doc_clock_behind"
 	| "doc_image"
 	| "doc_key"
 	| "doc_other"
