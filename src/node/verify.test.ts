@@ -729,6 +729,7 @@ describe("TLS", () => {
 	});
 });
 
+// why: by-hand live check against production; no CI lane sets VERIFY_LIVE (see .github/opt-in-tests.csv).
 describe.runIf(process.env.VERIFY_LIVE === "1")(
 	"against prod (VERIFY_LIVE=1)",
 	() => {
