@@ -64,6 +64,8 @@ const E2EE_HEADERS = [
 	"x-signing-algo",
 	"x-encryption-version",
 	"x-encrypt-all-fields",
+	"x-key-mode",
+	"x-near-max-output-tokens",
 	"ehbp-encapsulated-key",
 	"x-tinfoil-model",
 	"x-tinfoil-max-output-tokens",

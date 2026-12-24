@@ -100,6 +100,8 @@ export const CONTENT_HEADERS = new Map(
 		"X-Signing-Algo",
 		"X-Encryption-Version",
 		"X-Encrypt-All-Fields",
+		"X-Key-Mode",
+		"X-Near-Max-Output-Tokens",
 		"Ehbp-Encapsulated-Key",
 		"X-Tinfoil-Model",
 		"X-Tinfoil-Max-Output-Tokens",
