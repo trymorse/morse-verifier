@@ -42,6 +42,7 @@ interface Scenario {
 		root?: "forged";
 		attestation?: ReplySpec[];
 		list?: "288-changed" | "254";
+		github?: { at: string; status: number; times: number };
 		log?: { drop?: number; replace?: [string, string] };
 		git?: "missing";
 		docker?: string;
@@ -55,8 +56,6 @@ const SCENARIOS = JSON.parse(
 
 const FORGED = testdata("golden_forged.json");
 
-/** Documents of five images under one forged root, written once, so their keys and the root's
- * hash are the same in every run. */
 /** A forged root whose three certificates have positive serials, as RFC 5280 requires: certs.ts draws eight random bytes, which half the time read negative. */
 async function positiveForge(now: number) {
 	for (;;) {
@@ -80,6 +79,8 @@ async function positiveForge(now: number) {
 	}
 }
 
+/** Documents of five images under one forged root, written once, so their keys and the root's
+ * hash are the same in every run. */
 async function forgeOnce() {
 	const now = Date.parse(SCENARIOS.now);
 	const forge = await positiveForge(now);
@@ -163,6 +164,10 @@ function worldOf(s: Scenario["world"]): World {
 						statement,
 						bundle: read("prod.sigstore.json"),
 					},
+		github: s.github && {
+			at: s.github.at,
+			firstReplies: Array(s.github.times).fill(response(s.github)),
+		},
 		log,
 		git: s.git,
 		docker: s.docker,

@@ -26,7 +26,7 @@ import {
 	withRelayHeaders,
 } from "../sealed_routes.ts";
 import type { Cert } from "../x509.ts";
-import { get, json, Unfinished } from "./io.ts";
+import { type GitHub, get, json, Unfinished, wait } from "./io.ts";
 import {
 	fetchSignedList,
 	type SignedList,
@@ -168,7 +168,7 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 
 /** Step 3 by an image's PCRs: the newest release on main that names them. A release found is kept;
  * PCRs none names read main again, at most once a minute. */
-function sources(fetchFn: typeof fetch, now: () => number) {
+function sources(github: GitHub, now: () => number) {
 	const found = new Map<string, Release>();
 	let releases: Promise<readonly Release[]> | undefined;
 	let readAt = 0;
@@ -177,7 +177,7 @@ function sources(fetchFn: typeof fetch, now: () => number) {
 		if (found.has(id)) return found.get(id);
 		if (!releases || now() - readAt >= 60_000) {
 			readAt = now();
-			releases = readReleases(fetchFn).catch((e: unknown) => {
+			releases = readReleases(github).catch((e: unknown) => {
 				releases = undefined;
 				throw e;
 			});
@@ -331,7 +331,8 @@ function createSealedFetch(
 	// Each fetch the checks make gets 30 s. A sealed reply streams for as long as it takes.
 	const quick: typeof fetch = (input, init) =>
 		reach.fetch(input, { ...init, signal: AbortSignal.timeout(30_000) });
-	const sourceOf = sources(quick, now);
+	const github = { fetch: quick, sleep: wait };
+	const sourceOf = sources(github, now);
 	const verified = new WeakSet<SealKey>();
 
 	/** Checks 1 to 3 for each document, and the keys of those that passed, newest first. A key any
@@ -340,7 +341,7 @@ function createSealedFetch(
 		if (instances.length === 0)
 			throw new VerifyError("Attestation", `${origin} lists no enclave`, false);
 		const at = now();
-		const files = await during("Allowed", () => fetchSignedList(quick));
+		const files = await during("Allowed", () => fetchSignedList(github));
 		let list: SignedList;
 		try {
 			list = verifySignedList(files, at);
@@ -763,25 +764,6 @@ function forOrigin(
 	);
 	perProcess.set(cacheKey, send);
 	return send;
-}
-
-export function wrapWithReceiptHook(
-	base: Fetch,
-	onReceipt?: AttestedOptions["onReceipt"],
-): Fetch {
-	if (!onReceipt) return base;
-	return async (input, init) => {
-		const req = new Request(input, init);
-		const bodyBytes = req.body
-			? new Uint8Array(await req.clone().arrayBuffer())
-			: new Uint8Array();
-		const reply = await base(req);
-		return withReceiptHook(
-			reply,
-			{ body: bodyBytes, url: req.url, method: req.method },
-			onReceipt,
-		);
-	};
 }
 
 function eitherMorseOrigin(

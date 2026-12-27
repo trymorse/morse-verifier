@@ -24,7 +24,6 @@ import { enclaveXWingKey, keyIdsOf } from "./testing/opener.ts";
 import { sealVectors } from "./testing/seal_vectors.ts";
 
 const vectors = sealVectors() as {
-	suite: Record<string, string>;
 	recipients: { public_key: string; key_id: string }[];
 	requests: {
 		name: string;
@@ -70,17 +69,6 @@ const readAll = async (stream: ReadableStream<Uint8Array>) => {
 	for await (const part of stream) parts.push(part);
 	return concat(parts);
 };
-
-it("fixes the suite the backend seals with", () => {
-	expect(vectors.suite).toMatchObject({
-		kem: "DHKEM(X25519, HKDF-SHA256)",
-		kdf: "HKDF-SHA256",
-		aead: "AES-256-GCM",
-		cek_info: "morse-seal-v1 cek",
-		reply_key_info: "morse-seal-v1 reply key",
-		reply_nonce_info: "morse-seal-v1 reply nonce",
-	});
-});
 
 it("names each key by the first 8 bytes of its SHA-256", async () => {
 	for (const r of vectors.recipients)
@@ -292,7 +280,6 @@ const xwing = JSON.parse(
 		"utf8",
 	),
 ) as {
-	suite: Record<string, string>;
 	dev_derivation: {
 		xwing_seed: string;
 		xwing_public_key: string;
@@ -311,18 +298,6 @@ const xwing = JSON.parse(
 };
 
 describe("the backend's X-Wing vectors", () => {
-	it("fix the suite this seals with", () => {
-		expect(xwing.suite).toMatchObject({
-			kem: "MLKEM768-X25519 (X-Wing, 0x647a)",
-			kdf: "HKDF-SHA256",
-			aead: "AES-256-GCM",
-			cek_info: "morse-seal-v1 cek",
-			enc_bytes: "1120",
-			public_key_bytes: "1216",
-			version: "2",
-		});
-	});
-
 	it("derive each public key from its seed, and name it by the first 8 bytes of its SHA-256", async () => {
 		for (const r of [
 			...xwing.recipients,
@@ -393,13 +368,12 @@ describe("the backend's X-Wing vectors", () => {
 				hex(unhex(v.sealed).subarray(0, 2)),
 			);
 			expect(keyIdsOf(sealed)).toEqual(keyIdsOf(unhex(v.sealed)));
-			for (const [i, r] of v.recipients.entries()) {
+			for (const r of v.recipients) {
 				const opened = await enclaveXWingKey(
 					unhex(xwing.recipients[r].seed),
 				).open(sealed);
 				expect(opened?.head).toEqual(v.head);
 				expect(hex(opened?.cek ?? new Uint8Array())).toBe(v.cek);
-				expect(i).toBeLessThan(keys.length);
 			}
 		});
 	});

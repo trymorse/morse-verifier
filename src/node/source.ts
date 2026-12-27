@@ -1,16 +1,15 @@
 import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import { z } from "zod";
-import { concat } from "../bytes.ts";
 import type { Pcrs } from "../pins.ts";
-import { causeOf, get, Unfinished } from "./io.ts";
+import { causeOf, fromGitHub, type GitHub, Unfinished } from "./io.ts";
 
 export const REPO = "github.com/trymorse/morse-enclave";
 export const ENCLAVE_REFS = `https://${REPO}.git/info/refs?service=git-upload-pack`;
 export const ENCLAVE_UPLOAD_PACK = `https://${REPO}.git/git-upload-pack`;
 
 const MAIN_BRANCH = "refs/heads/main";
-const MAX_PACK_BODY = 16 << 20;
+const MAX_PACK_MIB = 16;
 const MAX_OBJECT_SIZE = 1 << 20;
 const SHA_RE = /^[0-9a-f]{40}$/;
 
@@ -432,6 +431,13 @@ export function parsePackCommits(pack: Uint8Array): Map<string, Uint8Array> {
 	return state.commits;
 }
 
+function releaseOf(commit: string, message: string): Release | undefined {
+	const m = MESSAGE.exec(message.endsWith("\n") ? message : `${message}\n`);
+	const [, name, pcr0, pcr1, pcr2, rootfs] = m ?? [];
+	if (!name || !pcr0 || !pcr1 || !pcr2) return undefined;
+	return { name, commit, pcrs: { pcr0, pcr1, pcr2 }, rootfs: rootfs ?? null };
+}
+
 function parseCommitObject(
 	commit: string,
 	object: Uint8Array,
@@ -451,19 +457,7 @@ function parseCommitObject(
 		}
 		parents.push(sha);
 	}
-	const message = text.slice(sep + 2);
-	const m = MESSAGE.exec(message.endsWith("\n") ? message : `${message}\n`);
-	const [, name, pcr0, pcr1, pcr2, rootfs] = m ?? [];
-	const release =
-		name && pcr0 && pcr1 && pcr2
-			? {
-					name,
-					commit,
-					pcrs: { pcr0, pcr1, pcr2 },
-					rootfs: rootfs ?? null,
-				}
-			: undefined;
-	return { parents, release };
+	return { parents, release: releaseOf(commit, text.slice(sep + 2)) };
 }
 
 export function walkMainCommits(
@@ -496,66 +490,33 @@ export function walkMainCommits(
 	return releases;
 }
 
-async function postUploadPack(
-	fetchFn: typeof fetch,
-	mainSha: string,
-): Promise<Uint8Array> {
-	const body = [
+const uploadPackRequest = (mainSha: string): RequestInit => ({
+	method: "POST",
+	headers: {
+		"Content-Type": "application/x-git-upload-pack-request",
+		Accept: "application/x-git-upload-pack-result",
+	},
+	body: [
 		pktLine(`want ${mainSha} no-progress filter agent=morse-verifier\n`),
 		pktLine("filter tree:0\n"),
 		pktLine(null),
 		pktLine("done\n"),
-	].join("");
-	let reply: Response;
-	try {
-		reply = await fetchFn(ENCLAVE_UPLOAD_PACK, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/x-git-upload-pack-request",
-				Accept: "application/x-git-upload-pack-result",
-			},
-			body,
-			redirect: "error",
-		});
-	} catch (e) {
-		throw new Unfinished(`${ENCLAVE_UPLOAD_PACK}: ${causeOf(e)}`);
-	}
-	if (reply.status !== 200) {
-		throw new Unfinished(`${ENCLAVE_UPLOAD_PACK} answered ${reply.status}`);
-	}
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	const reader = reply.body?.getReader();
-	try {
-		for (;;) {
-			const read = reader ? await reader.read() : { done: true as const };
-			if (read.done) break;
-			size += read.value.length;
-			if (size > MAX_PACK_BODY) {
-				await reader?.cancel();
-				throw new Unfinished(`${ENCLAVE_UPLOAD_PACK} sent more than 16 MiB`);
-			}
-			chunks.push(read.value);
-		}
-	} catch (e) {
-		if (e instanceof Unfinished) throw e;
-		throw new Unfinished(`${ENCLAVE_UPLOAD_PACK}: ${causeOf(e)}`);
-	}
-	return concat(chunks);
-}
+	].join(""),
+});
 
-export async function readReleases(fetchFn: typeof fetch): Promise<Release[]> {
-	const refs = await get(fetchFn, ENCLAVE_REFS);
-	if (refs.status !== 200) {
-		throw new Unfinished(`${ENCLAVE_REFS} answered ${refs.status}`);
-	}
-	const tip = mainTipFromRefs(refs.body);
+export async function readReleases(github: GitHub): Promise<Release[]> {
+	const tip = mainTipFromRefs(await fromGitHub(github, ENCLAVE_REFS));
 	if (!tip) {
 		throw new Unfinished(
 			`${ENCLAVE_REFS} advertises no ${MAIN_BRANCH}, so no releases`,
 		);
 	}
-	const raw = await postUploadPack(fetchFn, tip);
+	const raw = await fromGitHub(
+		github,
+		ENCLAVE_UPLOAD_PACK,
+		uploadPackRequest(tip),
+		MAX_PACK_MIB,
+	);
 	const pack = stripUploadPackPkts(raw);
 	const commits = parsePackCommits(pack);
 	return walkMainCommits(commits, tip);
@@ -568,16 +529,9 @@ export function parseLog(log: string): Release[] {
 	for (const entry of log.split("\0")) {
 		const newline = entry.indexOf("\n");
 		const commit = entry.slice(0, newline);
-		const message = entry.slice(newline + 1);
-		const m = MESSAGE.exec(message.endsWith("\n") ? message : `${message}\n`);
-		const [, name, pcr0, pcr1, pcr2, rootfs] = m ?? [];
-		if (!SHA_RE.test(commit) || !name || !pcr0 || !pcr1 || !pcr2) continue;
-		releases.push({
-			name,
-			commit,
-			pcrs: { pcr0, pcr1, pcr2 },
-			rootfs: rootfs ?? null,
-		});
+		if (!SHA_RE.test(commit)) continue;
+		const release = releaseOf(commit, entry.slice(newline + 1));
+		if (release) releases.push(release);
 	}
 	return releases;
 }

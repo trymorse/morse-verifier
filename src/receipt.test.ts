@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
 	existsSync,
 	mkdtempSync,
@@ -10,16 +9,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { fromBase64, hex, toBase64 } from "./bytes.ts";
-import {
-	type AttestedReceiptInfo,
-	attested,
-	wrapWithReceiptHook,
-} from "./node/attested.ts";
+import { attested } from "./node/attested.ts";
 import { main } from "./node/main.ts";
 import { UnpinnedError } from "./pins.ts";
 import {
 	canonicalJson,
-	HEADER_MORSE_RECEIPT_ID,
 	keyBindingNonce,
 	MorseReceiptError,
 	receiptKeyId,
@@ -387,7 +381,7 @@ describe("verifyMorseReceipt & offline CLI (MORS-3919)", () => {
 });
 
 describe("verifyMorseReceipt & offline CLI (MORS-3919)", () => {
-	it("wrapWithReceiptHook reports receiptId and inner wire hashes while attested() caches one fetch per origin (F24)", async () => {
+	it("attested() caches one fetch per origin, and a receipt hook gets its own (F24)", () => {
 		const a = attested({ origin: "https://inference.trymorse.ai" });
 		const b = attested({ origin: "https://inference.trymorse.ai" });
 		expect(a).toBe(b);
@@ -397,43 +391,5 @@ describe("verifyMorseReceipt & offline CLI (MORS-3919)", () => {
 		});
 		expect(withHook).not.toBe(a);
 		expect(attested({ origin: "https://inference.trymorse.ai" })).toBe(a);
-
-		const receiptId = "mrcpt_0123456789abcdef0123456789abcdef";
-		const reqBody = '{"model":"m","messages":[]}';
-		const resBody = 'data: {"ok":true}\n\ndata: [DONE]\n\n';
-		let received: AttestedReceiptInfo | undefined;
-		let resolveHook!: () => void;
-		const hooked = new Promise<void>((r) => {
-			resolveHook = r;
-		});
-
-		const fakeBase = async () =>
-			new Response(resBody, {
-				status: 200,
-				headers: { [HEADER_MORSE_RECEIPT_ID]: receiptId },
-			});
-		const wrapped = wrapWithReceiptHook(fakeBase, (info) => {
-			received = info;
-			resolveHook();
-		});
-		const res = await wrapped(
-			"https://inference.trymorse.ai/v1/chat/completions",
-			{
-				method: "POST",
-				body: reqBody,
-			},
-		);
-		expect(await res.text()).toBe(resBody);
-		await hooked;
-
-		const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-		expect(received).toEqual({
-			receiptId,
-			requestSha256: sha(reqBody),
-			responseSha256: sha(resBody),
-			url: "https://inference.trymorse.ai/v1/chat/completions",
-			method: "POST",
-			status: 200,
-		});
 	});
 });

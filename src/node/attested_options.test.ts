@@ -304,8 +304,14 @@ describe("attested() receipt hashing and E2EE header edge cases", () => {
 		const expectedReqSha = createHash("sha256")
 			.update(sealedBody)
 			.digest("hex");
-		expect(received?.receiptId).toBe(receiptId);
-		expect(received?.requestSha256).toBe(expectedReqSha);
+		expect(received).toEqual({
+			receiptId,
+			requestSha256: expectedReqSha,
+			responseSha256: createHash("sha256").update('{"ok":true}').digest("hex"),
+			url: `${s.at}/v1/messages`,
+			method: "POST",
+			status: 200,
+		});
 	});
 
 	it("does not treat an empty E2EE header as E2EE when enforcing floor and privacyVeil", async () => {

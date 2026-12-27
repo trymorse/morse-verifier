@@ -24,6 +24,8 @@ Pin a version from [npm's version list](https://www.npmjs.com/package/@askmorse/
 | 1 | A check failed at the step it names. Send nothing to these enclaves. |
 | 2 | It couldn't finish because of the network, a rate limit, missing `git` or Docker, or bad arguments. Nothing past that step is proven. Run it again. |
 
+When GitHub answers a read with 429 or 5xx, or drops the connection, the verifier tries that read up to 3 more times, waiting 3.5 seconds in all, before it exits 2.
+
 ## What it checks
 
 It checks prod only, judges times by your clock, and ignores the unsigned `environment` and `proxy_time` fields. [verify.ts](src/node/verify.ts) runs the checks in order. [signed_list.ts](src/node/signed_list.ts), [source.ts](src/node/source.ts), [rebuild.ts](src/node/rebuild.ts), and [tls.ts](src/node/tls.ts) open with the commands they stand for. The rules for a document are in [nitro.ts](src/nitro.ts), [x509.ts](src/x509.ts), and [pins.ts](src/pins.ts).
@@ -140,6 +142,7 @@ Without `origin` it sends to either of the door's two names, `https://inference.
 - It refuses every other route, every other origin, and every redirect, and sends nothing.
 - A `dispatcher` from the SDK's `fetchOptions` carries the request. The checks' fetches use Node's global dispatcher.
 - It accepts a key only when every listed document naming it passed. It refreshes keys when the oldest document is 30 minutes old, so a revocation takes effect within 30 minutes. One failing enclave doesn't block the others. It has no `--release` or `--rebuild`.
+- It tries a failed GitHub read again as the command line does.
 - It retries once on a 421 `sealed_key_unknown`, and once on `sealed_stale`, which means your clock is more than 2 minutes off.
 - It throws a `VerifyError` with `step`, `reason`, and `retryable`, whose message ends `Nothing was sent.`, or after a retry `Nothing was sent but the first try, which was sealed to keys that had passed.` The OpenAI SDK wraps it in an `APIConnectionError`.
 

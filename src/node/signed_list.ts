@@ -25,8 +25,9 @@ import { HashAlgorithm, TrustedRoot } from "@sigstore/protobuf-specs";
 import { toSignedEntity, toTrustMaterial, Verifier } from "@sigstore/verify";
 import { z } from "zod";
 import { type Checkpoint, readCheckpoint } from "../note.ts";
+import { PINS_WITNESS_KEYS } from "../witness_list.ts";
 import { parseCert } from "../x509.ts";
-import { get, json, Unfinished } from "./io.ts";
+import { fromGitHub, type GitHub, json, Unfinished } from "./io.ts";
 import { SIGSTORE_TRUSTED_ROOT } from "./sigstore_root.ts";
 
 // The branch's tip comes from git's ref advertisement, and every file from raw.githubusercontent.com
@@ -102,26 +103,9 @@ export function parseWitness(vkey: string, operator: string): Witness {
 	};
 }
 
-// The enclave's witnesses and k (internal/door/trust.go), all four staging or test tier: each one's
-// published verifier key, "name+hash+base64(0x04 || Ed25519 key)", and who runs it.
-const WITNESSES = [
-	[
-		"krabbel.ct.ipng.ch+4b10dbd8+BO4sLOtnhktlqMCejDx9C5LDd+/xZxbmBb6BP9ZD2Def",
-		"IPng Networks",
-	],
-	[
-		"staging.witness.transparency.goog/ring-any-bells+2e1a8dc9+BG5JTpLc3FJtwzgh1Uv+Qelz9qeOH2bfWjS1s0s+y4rL",
-		"TrustFabric",
-	],
-	[
-		"witness.stagemole.eu+67f7aea0+BEqSG3yu9YrmcM3BHvQYTxwFj3uSWakQepafafpUqklv",
-		"Mullvad VPN",
-	],
-	[
-		"witness.navigli.sunlight.geomys.org+a3e00fe2+BNy/co4C1Hn1p+INwJrfUlgz7W55dSZReusH/GhUhJ/G",
-		"Geomys",
-	],
-].map(([vkey, operator]) => parseWitness(vkey, operator));
+const WITNESSES = PINS_WITNESS_KEYS.map(([vkey, operator]) =>
+	parseWitness(vkey, operator),
+);
 
 export interface ListTrust {
 	readonly signer: Signer;
@@ -192,21 +176,12 @@ const indexSchema = z
 	);
 
 export async function fetchSignedList(
-	fetchFn: typeof fetch,
+	github: GitHub,
 ): Promise<SignedListFiles> {
-	const refs = await get(fetchFn, REFS);
-	if (refs.status !== 200)
-		throw new Unfinished(`${REFS} answered ${refs.status}`);
-	const commit = tipOf(refs.body);
+	const commit = tipOf(await fromGitHub(github, REFS));
 	if (!commit)
 		throw new Unfinished(`${REFS} advertises no ${BRANCH}, so no signed list`);
-	const file = async (path: string) => {
-		const url = `${RAW}/${commit}/${path}`;
-		const got = await get(fetchFn, url);
-		if (got.status !== 200)
-			throw new Unfinished(`${url} answered ${got.status}`);
-		return got.body;
-	};
+	const file = (path: string) => fromGitHub(github, `${RAW}/${commit}/${path}`);
 	const index = indexSchema.safeParse(json(await file("prod/index.json")));
 	if (!index.success)
 		throw new Unfinished(

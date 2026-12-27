@@ -20,6 +20,10 @@ import {
 	walkMainCommits,
 } from "./source.ts";
 
+const over = (fetchFn: typeof fetch) => ({
+	fetch: fetchFn,
+	sleep: async () => {},
+});
 const P = (c: string) => c.repeat(96);
 const commit = (c: string) => c.repeat(40);
 const message = (name: string, rootfs = true) =>
@@ -158,7 +162,7 @@ describe("readReleases (pure-HTTPS Git smart HTTP)", () => {
 			return new Response("not found", { status: 404 });
 		}) as typeof fetch;
 
-		const releases = await readReleases(fetchFn);
+		const releases = await readReleases(over(fetchFn));
 		expect(releases).toHaveLength(60);
 		expect(releases[0]).toEqual({
 			name: "v2026.11.15",
@@ -284,11 +288,11 @@ describe("readReleases and PACK v2 error handling", () => {
 			const pkt = (errLine.length + 4).toString(16).padStart(4, "0") + errLine;
 			return new Response(pkt, { status: 200 });
 		}) as typeof fetch;
-		await expect(readReleases(errFetch)).rejects.toThrow(Unfinished);
+		await expect(readReleases(over(errFetch))).rejects.toThrow(Unfinished);
 
 		const failFetch = (async () =>
 			new Response("nope", { status: 503 })) as typeof fetch;
-		await expect(readReleases(failFetch)).rejects.toThrow(Unfinished);
+		await expect(readReleases(over(failFetch))).rejects.toThrow(Unfinished);
 	});
 
 	it("rejects truncated or high-bit copy commands and overflowing OFS_DELTA offsets", () => {
@@ -359,6 +363,8 @@ describe("readReleases and PACK v2 error handling", () => {
 			});
 			return new Response(stream, { status: 200 });
 		}) as typeof fetch;
-		await expect(readReleases(brokenStreamFetch)).rejects.toThrow(Unfinished);
+		await expect(readReleases(over(brokenStreamFetch))).rejects.toThrow(
+			Unfinished,
+		);
 	});
 });

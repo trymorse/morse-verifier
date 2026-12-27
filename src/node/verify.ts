@@ -22,8 +22,10 @@ import {
 	exec,
 	get,
 	json,
+	type Sleep,
 	tempDir,
 	Unfinished,
+	wait,
 } from "./io.ts";
 import { cloneForRebuild, rebuild } from "./rebuild.ts";
 import {
@@ -58,7 +60,7 @@ export interface VerifyOptions {
 	readonly fetch?: typeof fetch;
 	readonly exec?: Exec;
 	readonly tls?: (host: string) => Promise<ServedKey>;
-	readonly sleep?: (ms: number) => Promise<void>;
+	readonly sleep?: Sleep;
 	/** The root AWS Nitro documents must chain to. Only tests pass another, with forged documents. */
 	readonly root?: Cert;
 }
@@ -134,7 +136,6 @@ const joined = (items: readonly string[]) =>
 	items.length < 3
 		? items.join(" and ")
 		: `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
-const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function ago(ms: number): string {
 	const minutes = Math.round(ms / 60_000);
@@ -272,6 +273,8 @@ export async function verify(options: VerifyOptions = {}): Promise<Report> {
 	const host = options.host ?? DEFAULT_HOST;
 	const now = options.now ?? Date.now;
 	const fetchFn = options.fetch ?? fetch;
+	const sleep = options.sleep ?? wait;
+	const github = { fetch: fetchFn, sleep };
 	const run = options.exec ?? exec;
 	const steps: Step[] = [];
 	const images: Image[] = [];
@@ -303,7 +306,7 @@ export async function verify(options: VerifyOptions = {}): Promise<Report> {
 		let got = await get(fetchFn, url);
 		if (got.status === 429) {
 			const seconds = retryAfter(got.headers.get("retry-after"), now());
-			await (options.sleep ?? wait)(seconds * 1000);
+			await sleep(seconds * 1000);
 			got = await get(fetchFn, url);
 		}
 		if (got.status === 429)
@@ -319,7 +322,7 @@ export async function verify(options: VerifyOptions = {}): Promise<Report> {
 		if (instances.length === 0)
 			throw new Failed("Attestation", `${host} lists no enclave`);
 
-		const files = await fetchSignedList(fetchFn);
+		const files = await fetchSignedList(github);
 		let listError = "";
 		try {
 			list = verifySignedList(files, now());
@@ -398,7 +401,7 @@ export async function verify(options: VerifyOptions = {}): Promise<Report> {
 
 			// 3. Source: a commit on main of the public repository names these PCRs as the release it
 			// is. That Morse's CI wrote them is all this proves without --rebuild.
-			releases ??= await readReleases(fetchFn);
+			releases ??= await readReleases(github);
 			const known = releases;
 			const named = known.filter((r) => samePcrs(r.pcrs, image.pcrs));
 			const [release, ...also] = named;

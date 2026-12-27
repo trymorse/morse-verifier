@@ -376,7 +376,7 @@ describe("parseWitness", () => {
 describe("fetchSignedList", () => {
 	it("reads the newest prod list at the tip of statements/images, every file at that commit", async () => {
 		const world = fake();
-		const files = await fetchSignedList(world.options.fetch);
+		const files = await fetchSignedList(world.options);
 		expect(files).toMatchObject({ name: LIST, commit: STATEMENTS_COMMIT });
 		expect(Buffer.from(files.statement)).toEqual(STATEMENT);
 		expect(files.bundle).toEqual(JSON.parse(BUNDLE.toString("utf8")));
@@ -389,27 +389,22 @@ describe("fetchSignedList", () => {
 		]);
 	});
 
-	const answering = (url: string, reply: () => Response) => {
-		const world = fake();
-		return (async (input: string) =>
-			String(input) === url
-				? reply()
-				: world.options.fetch(input)) as typeof fetch;
-	};
+	const answering = (at: string, answer: () => Response) =>
+		fake({ github: { at, firstReplies: [answer] } }).options;
 
 	it("could not finish when morse-pins advertises no statements/images", async () => {
-		const fetchFn = answering(
+		const github = answering(
 			REFS,
 			() => new Response(advertisement(STATEMENTS_COMMIT, "refs/heads/other")),
 		);
-		await expect(fetchSignedList(fetchFn)).rejects.toThrow(
+		await expect(fetchSignedList(github)).rejects.toThrow(
 			/advertises no refs\/heads\/statements\/images, so no signed list$/,
 		);
 	});
 
 	it("could not finish when the index names a file outside the list's own name", async () => {
 		const index = `https://raw.githubusercontent.com/trymorse/morse-pins/${STATEMENTS_COMMIT}/prod/index.json`;
-		const fetchFn = answering(index, () =>
+		const github = answering(index, () =>
 			Response.json([
 				{
 					sequence: 288,
@@ -419,7 +414,7 @@ describe("fetchSignedList", () => {
 				},
 			]),
 		);
-		await expect(fetchSignedList(fetchFn)).rejects.toThrow(
+		await expect(fetchSignedList(github)).rejects.toThrow(
 			/prod\/index\.json is not an index of signed lists$/,
 		);
 	});

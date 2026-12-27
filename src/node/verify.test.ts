@@ -108,6 +108,158 @@ describe("verify(), on the captures from 2026-11-11", () => {
 	});
 });
 
+const STATEMENTS = `https://raw.githubusercontent.com/trymorse/morse-pins/${STATEMENTS_COMMIT}`;
+const NOTHING = "Nothing was checked.";
+const PAST_ALLOWED = "Nothing was checked past Allowed.";
+const GITHUB_READS = [
+	{ of: "morse-pins' refs", at: REFS, checked: NOTHING },
+	{ of: "the index", at: `${STATEMENTS}/prod/index.json`, checked: NOTHING },
+	{
+		of: "the list",
+		at: `${STATEMENTS}/${LIST}.statement.json`,
+		checked: NOTHING,
+	},
+	{
+		of: "its bundle",
+		at: `${STATEMENTS}/${LIST}.sigstore.json`,
+		checked: NOTHING,
+	},
+	{ of: "morse-enclave's refs", at: ENCLAVE_REFS, checked: PAST_ALLOWED },
+	{ of: "main's commits", at: ENCLAVE_UPLOAD_PACK, checked: PAST_ALLOWED },
+];
+
+const dropped = (message: string, cause: string) =>
+	Object.assign(new TypeError(message), { cause: new Error(cause) });
+const cutOff = () =>
+	new Response(
+		new ReadableStream<Uint8Array>({
+			start: (c) => c.enqueue(new TextEncoder().encode("001e# serv")),
+			pull: (c) => c.error(dropped("terminated", "other side closed")),
+		}),
+	);
+const GITHUB_FAULTS: [string, () => Response][] = [
+	[
+		" answered 429",
+		() => new Response("429: Too Many Requests", { status: 429 }),
+	],
+	[" answered 500", () => new Response("", { status: 500 })],
+	[" answered 503", () => new Response("", { status: 503 })],
+	[
+		": read ECONNRESET",
+		() => {
+			throw dropped("fetch failed", "read ECONNRESET");
+		},
+	],
+	[": other side closed", cutOff],
+];
+
+const changedStatement = Uint8Array.from(STATEMENT);
+changedStatement.set([0x20], changedStatement.length - 3);
+const VERDICTS = [
+	{
+		name: "a world that passes",
+		world: {},
+		reads: 6,
+		exitCode: 0,
+		ends: "Passed. The enclaves api.trymorse.ai lists run v2026.11.15 of github.com/trymorse/morse-enclave, as published (not rebuilt here).",
+	},
+	{
+		name: "a list that was changed",
+		world: {
+			list: {
+				name: LIST,
+				statement: changedStatement,
+				bundle: read("prod.sigstore.json"),
+			},
+		},
+		reads: 4,
+		exitCode: 1,
+		ends: "Failed at Allowed. Don't send anything to these enclaves.",
+	},
+	{
+		name: "an image main does not name",
+		world: { log: LOG.split("\0").slice(1).join("\0") },
+		reads: 6,
+		exitCode: 1,
+		ends: "Failed at Source. Don't send anything to these enclaves.",
+	},
+];
+
+const CASES = VERDICTS.flatMap((v) =>
+	GITHUB_READS.slice(0, v.reads).map((read) => ({ ...v, ...read })),
+);
+
+async function verifyWith(
+	world: World,
+	at: string,
+	firstReplies: (() => Response)[],
+) {
+	const asked = fake({ ...world, github: { at, firstReplies } });
+	const r = await verify(asked.options);
+	return {
+		exitCode: r.exitCode,
+		verdict: r.verdict[0],
+		reads: asked.fetched.filter((url) => url === at).length,
+		slept: asked.slept,
+	};
+}
+
+// why: issue #4151: one 503 from GitHub ended a release's smoke check. The rule: however GitHub's reads fail, the
+// verdict is the one it gives with GitHub healthy, or that it could not finish. Bound: one of its six reads failing
+// one to four times in a row, each of five ways.
+describe("a GitHub read that fails", () => {
+	it.each(
+		CASES,
+	)("leaves $name its verdict when $of fails up to 3 times", async (c) => {
+		for (const [, fault] of GITHUB_FAULTS)
+			for (const failures of [1, 2, 3])
+				expect(
+					await verifyWith(c.world, c.at, Array(failures).fill(fault)),
+				).toEqual({
+					exitCode: c.exitCode,
+					verdict: c.ends,
+					reads: failures + 1,
+					slept: [500, 1000, 2000].slice(0, failures),
+				});
+	});
+
+	it.each(
+		CASES,
+	)("could not finish on $name when $of fails 4 times", async (c) => {
+		for (const [cause, fault] of GITHUB_FAULTS)
+			expect(await verifyWith(c.world, c.at, Array(4).fill(fault))).toEqual({
+				exitCode: 2,
+				verdict: `Could not finish: ${c.at}${cause}. ${c.checked}`,
+				reads: 4,
+				slept: [500, 1000, 2000],
+			});
+	});
+
+	it.each([
+		[" answered 404", () => new Response("404: Not Found", { status: 404 })],
+		[
+			": The operation was aborted due to timeout",
+			() => {
+				throw new DOMException(
+					"The operation was aborted due to timeout",
+					"TimeoutError",
+				);
+			},
+		],
+		[
+			" sent more than 1 MiB",
+			() => new Response(new Uint8Array((1 << 20) + 1)),
+		],
+	])("is not tried again when it%s", async (cause, reply) => {
+		expect(await verifyWith({}, REFS, [reply])).toEqual({
+			exitCode: 2,
+			verdict: `Could not finish: ${REFS}${cause}. ${NOTHING}`,
+			reads: 1,
+			slept: [],
+		});
+	});
+});
+
 describe("Attestation", () => {
 	it("fails a document whose signature has one byte changed, naming its enclave", async () => {
 		const [first, second] = liveInstances();

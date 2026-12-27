@@ -16,7 +16,8 @@ export class Unfinished extends Error {
 	}
 }
 
-const MAX_BODY = 1 << 20;
+// why: the network refused or cut off the read, so unlike any other Unfinished the same read may work a moment later.
+class Dropped extends Unfinished {}
 
 export interface Got {
 	readonly status: number;
@@ -24,32 +25,83 @@ export interface Got {
 	readonly body: Uint8Array;
 }
 
-/** GETs `url` and reads at most 1 MiB of its body. A network error or a longer body is Unfinished. */
-export async function get(
+// why: a read that ran out its time limit has already held the caller that long, so it is not tried again.
+const RAN_OUT = ["TimeoutError", "HeadersTimeoutError", "BodyTimeoutError"];
+
+function stopped(url: string, e: unknown): Unfinished {
+	const cause = e instanceof Error && e.cause instanceof Error ? e.cause : e;
+	const reason = `${url}: ${causeOf(e)}`;
+	return cause instanceof Error && RAN_OUT.includes(cause.name)
+		? new Unfinished(reason)
+		: new Dropped(reason);
+}
+
+async function request(
 	fetchFn: typeof fetch,
 	url: string,
-	redirect: RequestRedirect = "error",
+	init: RequestInit,
+	maxMiB: number,
 ): Promise<Got> {
+	const chunks: Uint8Array[] = [];
 	let reply: Response;
 	try {
-		reply = await fetchFn(url, { redirect });
-	} catch (e) {
-		throw new Unfinished(`${url}: ${causeOf(e)}`);
-	}
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	const reader = reply.body?.getReader();
-	for (;;) {
-		const read = reader ? await reader.read() : { done: true as const };
-		if (read.done) break;
-		size += read.value.length;
-		if (size > MAX_BODY) {
-			await reader?.cancel();
-			throw new Unfinished(`${url} sent more than 1 MiB`);
+		reply = await fetchFn(url, { redirect: "error", ...init });
+		const reader = reply.body?.getReader();
+		let size = 0;
+		for (;;) {
+			const read = reader ? await reader.read() : { done: true as const };
+			if (read.done) break;
+			size += read.value.length;
+			if (size > maxMiB << 20) {
+				await reader?.cancel();
+				throw new Unfinished(`${url} sent more than ${maxMiB} MiB`);
+			}
+			chunks.push(read.value);
 		}
-		chunks.push(read.value);
+	} catch (e) {
+		throw e instanceof Unfinished ? e : stopped(url, e);
 	}
 	return { status: reply.status, headers: reply.headers, body: concat(chunks) };
+}
+
+/** GETs `url` and reads at most 1 MiB of its body. A network error or a longer body is Unfinished. */
+export const get = (fetchFn: typeof fetch, url: string): Promise<Got> =>
+	request(fetchFn, url, {}, 1);
+
+export type Sleep = (ms: number) => Promise<void>;
+export const wait: Sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const GITHUB_WAITS_MS = [500, 1000, 2000];
+const busy = (got: Got) => got.status === 429 || got.status >= 500;
+
+export interface GitHub {
+	readonly fetch: typeof fetch;
+	readonly sleep: Sleep;
+}
+
+const bodyOf = (url: string, got: Got): Uint8Array => {
+	if (got.status !== 200) throw new Unfinished(`${url} answered ${got.status}`);
+	return got.body;
+};
+
+// why: GitHub answers some reads with 429, 5xx or a dropped connection, which without another try ends the whole check.
+// Only a whole 200 is ever returned, so nothing a check decides depends on how many tries it took.
+export async function fromGitHub(
+	github: GitHub,
+	url: string,
+	init: RequestInit = {},
+	maxMiB = 1,
+): Promise<Uint8Array> {
+	const read = () => request(github.fetch, url, init, maxMiB);
+	for (const ms of GITHUB_WAITS_MS) {
+		const got = await read().catch((e: unknown) => {
+			if (e instanceof Dropped) return undefined;
+			throw e;
+		});
+		if (got && !busy(got)) return bodyOf(url, got);
+		await github.sleep(ms);
+	}
+	return bodyOf(url, await read());
 }
 
 /** The JSON in `bytes`, or undefined if they hold none. */

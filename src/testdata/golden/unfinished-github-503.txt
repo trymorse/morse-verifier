@@ -1,0 +1,6 @@
+@askmorse/verify 0.0.0
+Checking the enclaves api.trymorse.ai lists
+
+Could not finish:
+https://raw.githubusercontent.com/trymorse/morse-pins/8ca79af1e6714d8705b61aec5503f96508f53873/prod/288-20261111T143126Z.statement.json
+answered 503. Nothing was checked.

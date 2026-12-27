@@ -85,7 +85,7 @@ export const sealsRoute = (method: string, pathAndQuery: string) =>
 export const plainRoute = (method: string, pathAndQuery: string) =>
 	matches(PLAIN_ROUTES, method, pathAndQuery);
 
-/** The headers the enclave reads from inside a seal, by their lowercase names. It drops any other. */
+/** why: headers carried inside a seal (the enclave reads them except Incremental, which the Phala v3 sender writes itself). */
 export const CONTENT_HEADERS = new Map(
 	[
 		"Content-Type",
@@ -95,6 +95,10 @@ export const CONTENT_HEADERS = new Map(
 		"X-E2EE-Algo",
 		"X-E2EE-Request-Key",
 		"X-E2EE-Prompt",
+		"E2EE-Model",
+		"E2EE-Path",
+		"X-Phala-Max-Output-Tokens",
+		"Incremental",
 		"X-Client-Pub-Key",
 		"X-Model-Pub-Key",
 		"X-Signing-Algo",

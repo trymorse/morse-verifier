@@ -53,6 +53,7 @@ export interface World {
 	/** The attestation replies, in order; the last one repeats. */
 	attestation?: (() => Response)[];
 	list?: { name: string; statement: Uint8Array; bundle: Uint8Array };
+	github?: { at: string; firstReplies: readonly (() => Response)[] };
 	log?: string;
 	git?: "missing";
 	docker?: "missing" | "down" | string;
@@ -189,6 +190,15 @@ const ran = (stdout = "", code = 0, tail = ""): Ran => ({ code, stdout, tail });
 const missing = (command: string) =>
 	Object.assign(new Error(`spawn ${command} ENOENT`), { code: "ENOENT" });
 
+const firstReply = (
+	github: World["github"],
+	url: string,
+	fetched: readonly string[],
+) =>
+	github?.at === url
+		? github.firstReplies[fetched.filter((f) => f === url).length - 1]
+		: undefined;
+
 /** verify()'s options for `world`, and every request and program it makes, with each program's
  * environment. */
 export function fake(world: World = {}) {
@@ -205,9 +215,7 @@ export function fake(world: World = {}) {
 	const raw = `https://raw.githubusercontent.com/trymorse/morse-pins/${STATEMENTS_COMMIT}`;
 	const enclaveSource = enclaveSourceFor(world.log);
 
-	const fetchFn = (async (input: string | URL | Request) => {
-		const url = String(input);
-		fetched.push(url);
+	const answer = (url: string): Response => {
 		if (url === "https://api.trymorse.ai/v1/attestation") {
 			const replies = world.attestation ?? [
 				() => new Response(ATTESTATION, { status: 200 }),
@@ -231,6 +239,11 @@ export function fake(world: World = {}) {
 		if (url === `${raw}/${list.name}.sigstore.json`)
 			return new Response(new Uint8Array(list.bundle), { status: 200 });
 		return new Response("not found", { status: 404 });
+	};
+	const fetchFn = (async (input: string | URL | Request) => {
+		const url = String(input);
+		fetched.push(url);
+		return firstReply(world.github, url, fetched)?.() ?? answer(url);
 	}) as typeof fetch;
 
 	const exec: Exec = async (command, args, { cwd = "", env } = {}) => {
@@ -239,7 +252,6 @@ export function fake(world: World = {}) {
 		if (command === "git") {
 			if (world.git === "missing") throw missing("git");
 			if (args[0] === "clone") return ran();
-			if (args.includes("log")) return ran(world.log ?? LOG);
 			if (args.includes("archive")) {
 				await writeFile(args[args.indexOf("-o") + 1], "a tar");
 				return ran();
