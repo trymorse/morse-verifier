@@ -144,6 +144,24 @@ describe("the head's Privacy Veil fields", () => {
 	});
 });
 
+// why: MORS-10471 has a sealed message say its photos went ahead; the server reads the head in Go's field order.
+it("says photos went ahead between the Veil's partition and body_len, and nothing when none did", () => {
+	const head = {
+		method: "POST",
+		path: "/v1/chat/completions",
+		headers: { "Content-Type": "application/json" },
+		ts: 1792216730,
+		privacy_veil_partition: "BwcHBwcHBwcHBwcHBwcHBw",
+	};
+	const text = (bytes: Bytes) => new TextDecoder().decode(bytes);
+	expect(text(headJson({ ...head, photos: true }, 2))).toBe(
+		'{"method":"POST","path":"/v1/chat/completions","headers":{"Content-Type":"application/json"},"ts":1792216730,"privacy_veil_partition":"BwcHBwcHBwcHBwcHBwcHBw","photos":true,"body_len":2}',
+	);
+	expect(text(headJson(head, 2))).toBe(
+		'{"method":"POST","path":"/v1/chat/completions","headers":{"Content-Type":"application/json"},"ts":1792216730,"privacy_veil_partition":"BwcHBwcHBwcHBwcHBwcHBw","body_len":2}',
+	);
+});
+
 describe.each(vectors.replies)("the reply vector $name", (v) => {
 	it("derives each frame's nonce", async () => {
 		const keys = await frameKeys(unhex(v.cek), unhex(v.salt));

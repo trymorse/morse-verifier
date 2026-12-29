@@ -76,6 +76,7 @@ export interface InnerHead {
 	/** The chat's cache partition for the Veil: at least 16 random bytes in unpadded base64url,
 	 * the same for every call of one chat. Left out when unset or empty. */
 	readonly privacy_veil_partition?: string;
+	readonly photos?: true;
 }
 
 export interface Draws {
@@ -268,6 +269,7 @@ export function headJson(head: InnerHead, bodyLength: number): Bytes {
 			...(head.privacy_veil_partition && {
 				privacy_veil_partition: head.privacy_veil_partition,
 			}),
+			...(head.photos && { photos: true }),
 			body_len: bodyLength,
 		}).replace(/[<>&\u2028\u2029]/g, (c) => GO_ESCAPES[c]),
 	);
