@@ -109,6 +109,10 @@ export const CONTENT_HEADERS = new Map(
 		"Ehbp-Encapsulated-Key",
 		"X-Tinfoil-Model",
 		"X-Tinfoil-Max-Output-Tokens",
+		"X-Morse-Encapsulated-Key",
+		"X-Morse-Host-Key",
+		"X-Morse-Model",
+		"X-Morse-Max-Output-Tokens",
 		"X-Morse-Receipt-Nonce",
 	].map((h) => [h.toLowerCase(), h]),
 );
