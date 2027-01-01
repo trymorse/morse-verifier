@@ -1,3 +1,4 @@
+// test-kind: Recorded data and cross-app parity checks
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { x25519 } from "@noble/curves/ed25519.js";

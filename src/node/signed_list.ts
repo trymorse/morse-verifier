@@ -20,6 +20,7 @@ import {
 	type KeyObject,
 	X509Certificate,
 } from "node:crypto";
+import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import { bundleFromJSON, ValidationError } from "@sigstore/bundle";
 import { HashAlgorithm, TrustedRoot } from "@sigstore/protobuf-specs";
 import { toSignedEntity, toTrustMaterial, Verifier } from "@sigstore/verify";
@@ -67,40 +68,133 @@ const SUBJECT_ALT_NAME = "2.5.29.17";
 const workflowOf = (s: Signer) =>
 	`https://github.com/${s.repository}/.github/workflows/sign.yml@refs/heads/main`;
 
-export interface Witness {
-	readonly name: string;
-	readonly operator: string;
-	readonly hash: Buffer;
-	readonly key: KeyObject;
+const COSIGNATURE_ED25519_ALG = 0x04;
+const COSIGNATURE_MLDSA44_ALG = 0x06;
+const MLDSA44_PUBLIC_KEY_SIZE = 1312;
+const MLDSA44_SIGNATURE_SIZE = 2420;
+const COSIGNED_SUBTREE_LABEL = Buffer.from("subtree/v1\n\0", "latin1");
+
+export type Witness =
+	| {
+			readonly alg: 0x04;
+			readonly name: string;
+			readonly operator: string;
+			readonly hash: Buffer;
+			readonly key: KeyObject;
+	  }
+	| {
+			readonly alg: 0x06;
+			readonly name: string;
+			readonly operator: string;
+			readonly hash: Buffer;
+			readonly key: Uint8Array;
+	  };
+
+function validCosignerName(name: string): boolean {
+	const bytes = Buffer.from(name, "utf8");
+	if (bytes.length < 1 || bytes.length > 255) return false;
+	for (const b of bytes) if (b < 0x20) return false;
+	return true;
+}
+
+interface CosignedSubtreeInput {
+	readonly cosignerName: string;
+	readonly seconds: bigint;
+	readonly origin: string;
+	readonly size: bigint;
+	readonly root: Uint8Array;
+}
+
+function cosignedSubtreeMessage({
+	cosignerName,
+	seconds,
+	origin,
+	size,
+	root,
+}: CosignedSubtreeInput): Uint8Array | undefined {
+	if (!validCosignerName(cosignerName) || !validCosignerName(origin))
+		return undefined;
+	if (root.length !== 32) return undefined;
+	const nameBytes = Buffer.from(cosignerName, "utf8");
+	const originBytes = Buffer.from(origin, "utf8");
+	const msg = Buffer.allocUnsafe(70 + nameBytes.length + originBytes.length);
+	let offset = 0;
+	COSIGNED_SUBTREE_LABEL.copy(msg, offset);
+	offset += COSIGNED_SUBTREE_LABEL.length;
+	msg[offset++] = nameBytes.length;
+	nameBytes.copy(msg, offset);
+	offset += nameBytes.length;
+	msg.writeBigUInt64BE(seconds, offset);
+	offset += 8;
+	msg[offset++] = originBytes.length;
+	originBytes.copy(msg, offset);
+	offset += originBytes.length;
+	msg.writeBigUInt64BE(0n, offset);
+	offset += 8;
+	msg.writeBigUInt64BE(size, offset);
+	offset += 8;
+	Buffer.from(root).copy(msg, offset);
+	return msg;
 }
 
 export function parseWitness(vkey: string, operator: string): Witness {
 	const [, name, hash, key] =
 		/^([^+\s]+)\+([0-9a-f]{8})\+(\S+)$/.exec(vkey) ?? [];
 	const raw = Buffer.from(key ?? "", "base64");
-	if (!name || raw.length !== 33 || raw[0] !== 0x04)
-		throw new Error(`${vkey} is not a cosignature/v1 Ed25519 verifier key`);
-	const keyHash = createHash("sha256")
-		.update(
-			Buffer.concat([Buffer.from(`${name}\n\x04`, "latin1"), raw.subarray(1)]),
-		)
-		.digest()
-		.subarray(0, 4);
-	if (keyHash.toString("hex") !== hash)
-		throw new Error(`the key hash of ${name} is not its key's`);
-	return {
-		name,
-		operator,
-		hash: keyHash,
-		key: createPublicKey({
-			key: {
-				kty: "OKP",
-				crv: "Ed25519",
-				x: raw.subarray(1).toString("base64url"),
-			},
-			format: "jwk",
-		}),
-	};
+	if (!name || raw.length < 2)
+		throw new Error(
+			`${vkey} is not a cosignature/v1 Ed25519 or ML-DSA-44 verifier key`,
+		);
+	const alg = raw[0];
+	const keyBytes = raw.subarray(1);
+	if (alg === COSIGNATURE_ED25519_ALG) {
+		if (keyBytes.length !== 32)
+			throw new Error(
+				`${vkey} is not a cosignature/v1 Ed25519 or ML-DSA-44 verifier key`,
+			);
+		const keyHash = createHash("sha256")
+			.update(Buffer.concat([Buffer.from(`${name}\n\x04`, "latin1"), keyBytes]))
+			.digest()
+			.subarray(0, 4);
+		if (keyHash.toString("hex") !== hash)
+			throw new Error(`the key hash of ${name} is not its key's`);
+		return {
+			alg: COSIGNATURE_ED25519_ALG,
+			name,
+			operator,
+			hash: keyHash,
+			key: createPublicKey({
+				key: {
+					kty: "OKP",
+					crv: "Ed25519",
+					x: keyBytes.toString("base64url"),
+				},
+				format: "jwk",
+			}),
+		};
+	}
+	if (alg === COSIGNATURE_MLDSA44_ALG) {
+		if (keyBytes.length !== MLDSA44_PUBLIC_KEY_SIZE || !validCosignerName(name))
+			throw new Error(
+				`${vkey} is not a cosignature/v1 Ed25519 or ML-DSA-44 verifier key`,
+			);
+		const keyHash = createHash("sha256")
+			.update(Buffer.concat([Buffer.from(`${name}\n\x06`, "latin1"), keyBytes]))
+			.digest()
+			.subarray(0, 4);
+		if (keyHash.toString("hex") !== hash)
+			throw new Error(`the key hash of ${name} is not its key's`);
+		return {
+			alg: COSIGNATURE_MLDSA44_ALG,
+			name,
+			operator,
+			hash: keyHash,
+			key: Uint8Array.from(keyBytes),
+		};
+	}
+	throw new Error(
+		`${vkey} is not a cosignature/v1 Ed25519 or ML-DSA-44 verifier key`,
+	);
 }
 
 const WITNESSES = PINS_WITNESS_KEYS.map(([vkey, operator]) =>
@@ -289,25 +383,59 @@ function loggedCertificate(body: Buffer): Buffer {
 	}
 }
 
-// The time in ms of each counted cosignature, earliest first: a cosignature/v1 signature, by a
-// witness of the trust, over the checkpoint's text. Each operator counts once, at its earliest.
-function cosignatures(
+function verifyCosignature(
+	w: Witness,
+	checkpoint: Checkpoint,
+	seconds: bigint,
+	raw: Buffer,
+): boolean {
+	switch (w.alg) {
+		case 0x04: {
+			if (raw.length !== 8 + 64) return false;
+			const signed = Buffer.from(
+				`cosignature/v1\ntime ${seconds}\n${checkpoint.text}`,
+				"utf8",
+			);
+			return cryptoVerify(null, signed, w.key, raw.subarray(8));
+		}
+		case 0x06: {
+			if (seconds === 0n || raw.length !== 8 + MLDSA44_SIGNATURE_SIZE)
+				return false;
+			const msg = cosignedSubtreeMessage({
+				cosignerName: w.name,
+				seconds,
+				origin: checkpoint.origin,
+				size: checkpoint.size,
+				root: checkpoint.root,
+			});
+			if (!msg) return false;
+			try {
+				return ml_dsa44.verify(raw.subarray(8), msg, w.key);
+			} catch {
+				return false;
+			}
+		}
+		default: {
+			const _exhaustive: never = w;
+			void _exhaustive;
+			return false;
+		}
+	}
+}
+
+export function cosignatures(
 	checkpoint: Checkpoint,
 	witnesses: readonly Witness[],
 ): number[] {
 	const earliest = new Map<string, number>();
 	for (const { name, hash, sig } of checkpoint.signatures) {
-		if (sig.length !== 8 + 64) continue;
+		if (sig.length < 8) continue;
 		const raw = Buffer.from(sig);
 		const seconds = raw.readBigUInt64BE(0);
 		if (seconds > 1n << 62n) continue;
-		const signed = Buffer.from(
-			`cosignature/v1\ntime ${seconds}\n${checkpoint.text}`,
-			"utf8",
-		);
 		for (const w of witnesses) {
 			if (w.name !== name || !w.hash.equals(hash)) continue;
-			if (!cryptoVerify(null, signed, w.key, raw.subarray(8))) continue;
+			if (!verifyCosignature(w, checkpoint, seconds, raw)) continue;
 			const at = Number(seconds) * 1000;
 			if (at < (earliest.get(w.operator) ?? Number.POSITIVE_INFINITY))
 				earliest.set(w.operator, at);

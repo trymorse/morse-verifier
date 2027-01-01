@@ -1,6 +1,8 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import { describe, expect, it } from "vitest";
+import { readCheckpoint } from "../note.ts";
 import {
 	advertisement,
 	BUNDLE,
@@ -12,6 +14,7 @@ import {
 	STATEMENTS_COMMIT,
 } from "../testing/world.ts";
 import {
+	cosignatures,
 	fetchSignedList,
 	type ListTrust,
 	MORSE_TRUST,
@@ -370,6 +373,172 @@ describe("parseWitness", () => {
 				"Mullvad VPN",
 			),
 		).toThrow(/^the key hash of witness\.stagemole\.eu is not its key's$/);
+	});
+});
+
+function pqFixture() {
+	const kp = ml_dsa44.keygen(new Uint8Array(32).fill(0x42));
+	const name = "witness.pq.example";
+	const keyHash = createHash("sha256")
+		.update(
+			Buffer.concat([Buffer.from(`${name}\n\x06`, "latin1"), kp.publicKey]),
+		)
+		.digest()
+		.subarray(0, 4);
+	const vkey = `${name}+${keyHash.toString("hex")}+${Buffer.concat([Buffer.from([0x06]), kp.publicKey]).toString("base64")}`;
+	return {
+		kp,
+		name,
+		keyHash,
+		vkey,
+		pqWitness: parseWitness(vkey, "PQ Operator"),
+	};
+}
+
+function signList254PQ(
+	name: string,
+	keyHash: Buffer,
+	secretKey: Uint8Array,
+	options: { tamper?: boolean; seconds?: bigint } = {},
+) {
+	const bundleObj = JSON.parse(BUNDLE_254.toString("utf8")) as {
+		verificationMaterial: {
+			tlogEntries: {
+				inclusionProof: { checkpoint: { envelope: string } };
+			}[];
+		};
+	};
+	const firstEntry = bundleObj.verificationMaterial.tlogEntries[0];
+	if (!firstEntry) throw new Error("missing tlog entry");
+	const env = firstEntry.inclusionProof.checkpoint.envelope;
+	const [text, sigBlock] = env.split("\n\n");
+	if (text === undefined || sigBlock === undefined)
+		throw new Error("malformed envelope");
+	const [origin, sizeStr, rootB64] = text.split("\n");
+	if (origin === undefined || sizeStr === undefined || rootB64 === undefined)
+		throw new Error("malformed checkpoint");
+	const seconds =
+		options.seconds ?? BigInt(Math.floor((SIGNED + 30_000) / 1000));
+	const tsBuf = Buffer.alloc(8);
+	tsBuf.writeBigUInt64BE(seconds);
+	const sizeBuf = Buffer.alloc(8);
+	sizeBuf.writeBigUInt64BE(BigInt(sizeStr));
+	const nameBytes = Buffer.from(name, "utf8");
+	const originBytes = Buffer.from(origin, "utf8");
+	const msg = Buffer.concat([
+		Buffer.from("subtree/v1\n\0", "latin1"),
+		Buffer.from([nameBytes.length]),
+		nameBytes,
+		tsBuf,
+		Buffer.from([originBytes.length]),
+		originBytes,
+		Buffer.alloc(8),
+		sizeBuf,
+		Buffer.from(rootB64, "base64"),
+	]);
+	const sig = Uint8Array.from(ml_dsa44.sign(msg, secretKey));
+	if (options.tamper && sig[0] !== undefined) sig[0] ^= 0xff;
+	const pqLine = `— ${name} ${Buffer.concat([keyHash, tsBuf, sig]).toString("base64")}`;
+	const sigLines = sigBlock.trimEnd().split("\n");
+	firstEntry.inclusionProof.checkpoint.envelope = `${text}\n\n${[...sigLines.slice(0, 3), pqLine].join("\n")}\n`;
+	return bundleObj;
+}
+
+describe("C2SP 0x06 ML-DSA-44 witnesses", () => {
+	it("accepts C2SP 0x06 ML-DSA-44 verifier keys and cosignatures alongside 0x04 Ed25519", () => {
+		const { kp, name, keyHash, pqWitness } = pqFixture();
+		expect(pqWitness.alg).toBe(0x06);
+		expect(pqWitness.name).toBe(name);
+		const mixedTrust: ListTrust = {
+			...MORSE_TRUST,
+			witnesses: [...MORSE_TRUST.witnesses, pqWitness],
+		};
+		const verified = verifySignedList(
+			{
+				name: "list-254-pq",
+				commit: STATEMENTS_COMMIT,
+				statement: STATEMENT_254,
+				bundle: signList254PQ(name, keyHash, kp.secretKey),
+			},
+			SIGNED + MINUTE,
+			mixedTrust,
+		);
+		expect(verified.witnesses).toBe(3);
+	});
+
+	it("refuses tampered 0x06 ML-DSA-44 signatures, timestamp 0, and short keys", () => {
+		const { kp, name, keyHash, pqWitness } = pqFixture();
+		const mixedTrust: ListTrust = {
+			...MORSE_TRUST,
+			witnesses: [...MORSE_TRUST.witnesses, pqWitness],
+		};
+		expect(() =>
+			verifySignedList(
+				{
+					name: "list-254-pq-bad",
+					commit: STATEMENTS_COMMIT,
+					statement: STATEMENT_254,
+					bundle: signList254PQ(name, keyHash, kp.secretKey, { tamper: true }),
+				},
+				SIGNED + MINUTE,
+				mixedTrust,
+			),
+		).toThrow(/^is cosigned by 2 of the 3 witnesses it needs$/);
+
+		expect(() =>
+			verifySignedList(
+				{
+					name: "list-254-pq-zero-ts",
+					commit: STATEMENTS_COMMIT,
+					statement: STATEMENT_254,
+					bundle: signList254PQ(name, keyHash, kp.secretKey, { seconds: 0n }),
+				},
+				SIGNED + MINUTE,
+				mixedTrust,
+			),
+		).toThrow(/^is cosigned by 2 of the 3 witnesses it needs$/);
+
+		const shortPub = kp.publicKey.subarray(0, 1311);
+		const shortHash = createHash("sha256")
+			.update(Buffer.concat([Buffer.from(`${name}\n\x06`, "latin1"), shortPub]))
+			.digest()
+			.subarray(0, 4);
+		expect(() =>
+			parseWitness(
+				`${name}+${shortHash.toString("hex")}+${Buffer.concat([Buffer.from([0x06]), shortPub]).toString("base64")}`,
+				"PQ Operator",
+			),
+		).toThrow(/not a cosignature\/v1 Ed25519 or ML-DSA-44 verifier key/);
+	});
+
+	it("verifies the shared fixed C2SP 0x06 vector and rejects its zero-timestamp note", () => {
+		const raw = read("c2sp_0x06_vector.json");
+		const serverCopy = new URL(
+			"../../../../../server/internal/sigstore/rekorv2/testdata/c2sp_0x06_vector.json",
+			import.meta.url,
+		);
+		if (existsSync(serverCopy)) {
+			expect(raw.equals(readFileSync(serverCopy))).toBe(true);
+		}
+		const vec = JSON.parse(raw.toString("utf8")) as {
+			operator: string;
+			seconds: number;
+			vkey: string;
+			note: string;
+			zero_ts_note: string;
+		};
+		const w = parseWitness(vec.vkey, vec.operator);
+		expect(w.alg).toBe(0x06);
+		const cp = readCheckpoint(vec.note);
+		expect("malformed" in cp).toBe(false);
+		if (!("malformed" in cp)) {
+			expect(cosignatures(cp, [w])).toEqual([vec.seconds * 1000]);
+		}
+		const zeroCp = readCheckpoint(vec.zero_ts_note);
+		expect("malformed" in zeroCp).toBe(false);
+		if (!("malformed" in zeroCp)) {
+			expect(cosignatures(zeroCp, [w])).toEqual([]);
+		}
 	});
 });
 

@@ -1,3 +1,4 @@
+// test-kind: Recorded data and cross-app parity checks
 import { readFileSync } from "node:fs";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
