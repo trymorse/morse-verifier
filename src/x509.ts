@@ -16,7 +16,7 @@ import {
 } from "@peculiar/asn1-x509";
 import { type Bytes, concat, equalBytes, fromBase64, hex } from "./bytes.ts";
 
-export const EC_KEY = "1.2.840.10045.2.1";
+const EC_KEY = "1.2.840.10045.2.1";
 export const P384 = "1.3.132.0.34";
 const RSA_KEY = "1.2.840.113549.1.1.1";
 const RSA_PSS = "1.2.840.113549.1.1.10";
@@ -288,7 +288,7 @@ async function signedBy(child: Cert, parent: Cert): Promise<boolean> {
 
 /** A DER ECDSA-Sig-Value as the `size`-byte r ‖ s WebCrypto verifies, or undefined when it is
  * not strict DER or either integer exceeds the curve. */
-export function rawEcdsaSignature(der: Bytes, size: number): Bytes | undefined {
+function rawEcdsaSignature(der: Bytes, size: number): Bytes | undefined {
 	const sig = strictSignature(der);
 	if (!sig) return undefined;
 	const r = scalar(sig.r, size);

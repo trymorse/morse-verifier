@@ -5,8 +5,7 @@ import { type Bytes, fromBase64 } from "./bytes.ts";
 
 const MAX_SIGNATURES = 100;
 
-export const validName = (name: string) =>
-	name.length > 0 && !/[ +\n\t]/.test(name);
+const validName = (name: string) => name.length > 0 && !/[ +\n\t]/.test(name);
 
 interface NoteSignature {
 	readonly name: string;
