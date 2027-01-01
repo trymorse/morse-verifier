@@ -1,3 +1,4 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { type Bytes, concat, fromBase64, hex } from "./bytes.ts";
 import { checkFresh, verifyNitroReceiptKeyDocument } from "./nitro.ts";
 import { NITRO_ROOT } from "./nitro_root.ts";
@@ -5,11 +6,39 @@ import type { PinnedImage } from "./pins.ts";
 import type { Cert } from "./x509.ts";
 
 export const MORSE_RECEIPT_VERSION = 1;
+const MORSE_RECEIPT_VERSION_MLDSA65 = 2;
 export const MORSE_RECEIPT_ID_PREFIX = "mrcpt_";
 export const KEY_BINDING_PREFIX = "morse-receipt-key-v1|";
+const KEY_BINDING_PREFIX_V2 = "morse-receipt-key-v2|";
 export const SIGNING_DOMAIN = "morse-receipt/1\x00";
+const SIGNING_DOMAIN_V2 = "morse-receipt/2\x00";
+const MLDSA65_PUBLIC_KEY_BYTES = 1952;
+const MLDSA65_SIGNATURE_BYTES = 3309;
 export const HEADER_MORSE_RECEIPT_ID = "X-Morse-Receipt-Id";
 export const HEADER_MORSE_RECEIPT_NONCE = "X-Morse-Receipt-Nonce";
+
+type ReceiptKeyKind =
+	| { readonly kind: "ed25519"; readonly bytes: Bytes }
+	| { readonly kind: "mldsa65"; readonly bytes: Bytes };
+
+function parseReceiptKey(bytes: Bytes | undefined): ReceiptKeyKind {
+	if (!bytes) {
+		throw new MorseReceiptError(
+			"invalid_public_key",
+			"receipt public key is not valid base64",
+		);
+	}
+	if (bytes.length === 32) {
+		return { kind: "ed25519", bytes };
+	}
+	if (bytes.length === MLDSA65_PUBLIC_KEY_BYTES) {
+		return { kind: "mldsa65", bytes };
+	}
+	throw new MorseReceiptError(
+		"invalid_public_key",
+		"receipt public key must be 32 bytes (Ed25519) or 1952 bytes (ML-DSA-65)",
+	);
+}
 
 const RECEIPT_ID_RE = /^mrcpt_[0-9a-f]{32}$/;
 const UTF8 = new TextEncoder();
@@ -131,13 +160,8 @@ async function sha256(bytes: Bytes): Promise<Bytes> {
 }
 
 export async function receiptKeyId(publicKey: Bytes): Promise<string> {
-	if (publicKey.length !== 32) {
-		throw new MorseReceiptError(
-			"invalid_public_key",
-			"Ed25519 public key must be 32 bytes",
-		);
-	}
-	const sum = await sha256(publicKey);
+	const parsed = parseReceiptKey(publicKey);
+	const sum = await sha256(parsed.bytes);
 	return hex(sum.subarray(0, 8));
 }
 
@@ -151,14 +175,11 @@ export async function keyBindingNonce(
 			"environment must be non-empty",
 		);
 	}
-	if (publicKey.length !== 32) {
-		throw new MorseReceiptError(
-			"invalid_public_key",
-			"Ed25519 public key must be 32 bytes",
-		);
-	}
+	const parsed = parseReceiptKey(publicKey);
+	const prefix =
+		parsed.kind === "ed25519" ? KEY_BINDING_PREFIX : KEY_BINDING_PREFIX_V2;
 	return sha256(
-		concat([UTF8.encode(`${KEY_BINDING_PREFIX}${environment}|`), publicKey]),
+		concat([UTF8.encode(`${prefix}${environment}|`), parsed.bytes]),
 	);
 }
 
@@ -169,17 +190,16 @@ export async function verifyMorseReceipt(
 ): Promise<MorseReceiptPayload> {
 	const pubBytes =
 		typeof publicKey === "string" ? fromBase64(publicKey) : publicKey;
-	if (!pubBytes || pubBytes.length !== 32) {
-		throw new MorseReceiptError(
-			"invalid_public_key",
-			"Ed25519 public key must be 32 bytes",
-		);
-	}
+	const parsedKey = parseReceiptKey(pubBytes ?? undefined);
 	const signed = receiptObject(raw);
-	await checkReceiptSignature(signed, pubBytes);
+	await checkReceiptSignature(signed, parsedKey);
 	// why: the signature covers every field, and the ones this reads before trusting it are checked below.
 	const receipt = signed as MorseReceiptPayload;
-	if (receipt.version !== MORSE_RECEIPT_VERSION) {
+	const wantVersion =
+		parsedKey.kind === "ed25519"
+			? MORSE_RECEIPT_VERSION
+			: MORSE_RECEIPT_VERSION_MLDSA65;
+	if (receipt.version !== wantVersion) {
 		throw new MorseReceiptError(
 			"unsupported_version",
 			`unsupported receipt version: ${String(receipt.version)}`,
@@ -194,7 +214,7 @@ export async function verifyMorseReceipt(
 			`invalid receipt_id: ${String(receipt.receipt_id)}`,
 		);
 	}
-	const wantKeyId = await receiptKeyId(pubBytes);
+	const wantKeyId = await receiptKeyId(parsedKey.bytes);
 	if (receipt.key_id !== wantKeyId) {
 		throw new MorseReceiptError(
 			"key_id_mismatch",
@@ -226,35 +246,17 @@ function receiptObject(raw: string | MorseReceiptPayload): object {
 	return parsed;
 }
 
-async function checkReceiptSignature(
-	signed: object,
+async function verifyEd25519ReceiptSig(
 	pubBytes: Bytes,
+	sigBytes: Bytes,
+	signingInput: Bytes,
 ): Promise<void> {
-	const { signature, ...unsigned }: { readonly signature?: unknown } = signed;
-	if (typeof signature !== "string" || signature.length === 0) {
-		throw new MorseReceiptError(
-			"missing_signature",
-			"receipt is missing signature",
-		);
-	}
-	const sigBytes = fromBase64(signature);
-	if (!sigBytes) {
-		throw new MorseReceiptError(
-			"invalid_signature",
-			"receipt signature is not valid base64",
-		);
-	}
 	if (sigBytes.length !== 64) {
 		throw new MorseReceiptError(
 			"invalid_signature",
 			"Ed25519 signature must be 64 bytes",
 		);
 	}
-	const signingInput = concat([
-		UTF8.encode(SIGNING_DOMAIN),
-		UTF8.encode(canonicalJson(unsigned)),
-	]);
-
 	const pubCopy = new Uint8Array(pubBytes.byteLength);
 	pubCopy.set(pubBytes);
 	const sigCopy = new Uint8Array(sigBytes.byteLength);
@@ -275,6 +277,87 @@ async function checkReceiptSignature(
 			"invalid_signature",
 			"Ed25519 signature does not verify",
 		);
+	}
+}
+
+function verifyMlDsa65ReceiptSig(
+	pubBytes: Bytes,
+	sigBytes: Bytes,
+	signingInput: Bytes,
+): void {
+	if (sigBytes.length !== MLDSA65_SIGNATURE_BYTES) {
+		throw new MorseReceiptError(
+			"invalid_signature",
+			"ML-DSA-65 signature must be 3309 bytes",
+		);
+	}
+	if (!ml_dsa65.verify(sigBytes, signingInput, pubBytes)) {
+		throw new MorseReceiptError(
+			"invalid_signature",
+			"ML-DSA-65 signature does not verify",
+		);
+	}
+}
+
+async function checkReceiptSignature(
+	signed: object,
+	parsedKey: ReceiptKeyKind,
+): Promise<void> {
+	const {
+		signature,
+		...unsigned
+	}: { readonly signature?: unknown; readonly version?: unknown } = signed;
+	const version = unsigned.version;
+	if (
+		version !== MORSE_RECEIPT_VERSION &&
+		version !== MORSE_RECEIPT_VERSION_MLDSA65
+	) {
+		throw new MorseReceiptError(
+			"unsupported_version",
+			`unsupported receipt version: ${String(version)}`,
+		);
+	}
+	const wantVersion =
+		parsedKey.kind === "ed25519"
+			? MORSE_RECEIPT_VERSION
+			: MORSE_RECEIPT_VERSION_MLDSA65;
+	if (version !== wantVersion) {
+		throw new MorseReceiptError(
+			"invalid_signature",
+			`receipt version ${String(version)} does not match ${parsedKey.kind} public key`,
+		);
+	}
+	if (typeof signature !== "string" || signature.length === 0) {
+		throw new MorseReceiptError(
+			"missing_signature",
+			"receipt is missing signature",
+		);
+	}
+	const sigBytes = fromBase64(signature);
+	if (!sigBytes) {
+		throw new MorseReceiptError(
+			"invalid_signature",
+			"receipt signature is not valid base64",
+		);
+	}
+	const domain =
+		parsedKey.kind === "ed25519" ? SIGNING_DOMAIN : SIGNING_DOMAIN_V2;
+	const signingInput = concat([
+		UTF8.encode(domain),
+		UTF8.encode(canonicalJson(unsigned)),
+	]);
+
+	switch (parsedKey.kind) {
+		case "ed25519":
+			await verifyEd25519ReceiptSig(parsedKey.bytes, sigBytes, signingInput);
+			return;
+		case "mldsa65":
+			verifyMlDsa65ReceiptSig(parsedKey.bytes, sigBytes, signingInput);
+			return;
+		default: {
+			const _exhaustive: never = parsedKey;
+			return _exhaustive;
+		}
 	}
 }
 
@@ -334,13 +417,8 @@ export async function verifyMorseReceiptKey(
 	options: ReceiptKeyOptions,
 ): Promise<VerifiedMorseReceiptKey> {
 	const pubBytes = fromBase64(ka.public_key);
-	if (!pubBytes || pubBytes.length !== 32) {
-		throw new MorseReceiptError(
-			"invalid_public_key",
-			"key_attestation.public_key is not valid base64",
-		);
-	}
-	const wantKeyId = await receiptKeyId(pubBytes);
+	const parsedKey = parseReceiptKey(pubBytes ?? undefined);
+	const wantKeyId = await receiptKeyId(parsedKey.bytes);
 	if (ka.key_id !== wantKeyId) {
 		throw new MorseReceiptError(
 			"key_id_mismatch",
@@ -356,8 +434,8 @@ export async function verifyMorseReceiptKey(
 	}
 	const bound: BoundKey = {
 		keyId: wantKeyId,
-		publicKey: pubBytes,
-		nonce: await keyBindingNonce(options.environment, pubBytes),
+		publicKey: parsedKey.bytes,
+		nonce: await keyBindingNonce(options.environment, parsedKey.bytes),
 	};
 	// why: a stand-in document is JSON, so it starts with `{`; a Nitro document is CBOR.
 	return docBytes[0] === 0x7b

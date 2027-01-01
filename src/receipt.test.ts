@@ -35,23 +35,18 @@ interface GoldenVector {
 	signed_receipt: Record<string, unknown>;
 }
 
-const IN_REPO_VECTORS = new URL(
-	"../../../../server/internal/morsereceipt/testdata/vectors.json",
-	import.meta.url,
-);
-const STAGED_VECTORS = new URL(
-	"./testdata/receipt_vectors.json",
-	import.meta.url,
-);
+function readVectors(inRepoName: string, stagedName: string): GoldenVector[] {
+	const inRepo = new URL(
+		`../../../../server/internal/morsereceipt/testdata/${inRepoName}`,
+		import.meta.url,
+	);
+	const staged = new URL(`./testdata/${stagedName}`, import.meta.url);
+	const file = existsSync(inRepo) ? inRepo : staged;
+	return (JSON.parse(readFileSync(file, "utf8")) as { vectors: GoldenVector[] })
+		.vectors;
+}
 
-const VECTORS: GoldenVector[] = (
-	JSON.parse(
-		readFileSync(
-			existsSync(IN_REPO_VECTORS) ? IN_REPO_VECTORS : STAGED_VECTORS,
-			"utf8",
-		),
-	) as { vectors: GoldenVector[] }
-).vectors;
+const VECTORS = readVectors("vectors.json", "receipt_vectors.json");
 
 function vector(i: number): GoldenVector {
 	const v = VECTORS[i];
@@ -391,5 +386,56 @@ describe("verifyMorseReceipt & offline CLI (MORS-3919)", () => {
 		});
 		expect(withHook).not.toBe(a);
 		expect(attested({ origin: "https://inference.trymorse.ai" })).toBe(a);
+	});
+
+	it("verifies shared ML-DSA-65 v2 golden vectors, bundles, and rejects cross-version keys", async () => {
+		const mldsaVectors = readVectors(
+			"vectors_mldsa65.json",
+			"receipt_vectors_mldsa65.json",
+		);
+		expect(mldsaVectors.length).toBeGreaterThanOrEqual(2);
+		const v1 = vector(0);
+		for (const v of mldsaVectors) {
+			const pub = fromBase64(v.public_key_base64);
+			expect(pub?.byteLength).toBe(1952);
+			if (!pub) return;
+			expect(await receiptKeyId(pub)).toBe(v.key_id);
+			expect(hex(await keyBindingNonce(v.environment, pub))).toBe(
+				v.key_binding_nonce_hex,
+			);
+			const verified = await verifyMorseReceipt(
+				JSON.stringify(v.signed_receipt),
+				v.public_key_base64,
+			);
+			expect(verified.version).toBe(2);
+			expect(verified.key_id).toBe(v.key_id);
+
+			await expect(
+				verifyMorseReceipt(
+					JSON.stringify(v.signed_receipt),
+					v1.public_key_base64,
+				),
+			).rejects.toThrow(MorseReceiptError);
+			await expect(
+				verifyMorseReceipt(
+					JSON.stringify(v1.signed_receipt),
+					v.public_key_base64,
+				),
+			).rejects.toThrow(MorseReceiptError);
+
+			const tampered = JSON.stringify(v.signed_receipt).replace(
+				verified.response.body_sha256,
+				"0".repeat(64),
+			);
+			await expect(
+				verifyMorseReceipt(tampered, v.public_key_base64),
+			).rejects.toThrow(MorseReceiptError);
+		}
+		const mlBundle = standInBundle(mldsaVectors[1] as GoldenVector);
+		const bOk = await verifyMorseReceiptBundle(JSON.stringify(mlBundle), {
+			environment: "dev",
+			allowStandIn: true,
+		});
+		expect(bOk.receipt.version).toBe(2);
 	});
 });
